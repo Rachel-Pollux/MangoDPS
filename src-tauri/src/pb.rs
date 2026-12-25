@@ -1,0 +1,628 @@
+//! 纯 Rust 无 Schema Protobuf Wire Format 解码器，提取实机已验证的 Attr / Damage / Buff / 昵称 事件。
+
+#[derive(Debug, Clone)]
+pub enum PbValue<'a> {
+    Varint(u64),
+    Fixed64(&'a [u8]),
+    Bytes(&'a [u8]),
+    Fixed32(&'a [u8]),
+}
+
+#[derive(Debug, Clone)]
+pub struct AttrEvent {
+    pub attr_id: u32,
+    pub value: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawDamageEvent {
+    pub target_uuid: Option<u64>,
+    pub dmg_type: u64,
+    pub damage: u64,
+    pub flag5: u64,
+    pub attacker: u64,
+    pub owner: Option<u64>,
+    pub skill_id: u64,
+    pub skill_lv: u64,
+    pub elem: Option<u64>,
+}
+
+/// 根据实体 UUID 位掩码判断是否为玩家/人机队友实体（实测：玩家/AI=10，怪物/木桩=1，召唤体=520）。
+#[inline]
+pub fn is_player_uuid(uuid: u64) -> bool {
+    ((uuid >> 6) & 0x3FF) == 10
+}
+
+#[inline]
+fn is_valid_entity_uuid(uuid: u64) -> bool {
+    let t = (uuid >> 6) & 0x3FF;
+    t == 10 || t == 1
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuffEventKind {
+    Add,
+    Change,
+    Remove,
+}
+
+#[derive(Debug, Clone)]
+pub struct RawBuffEvent {
+    pub kind: BuffEventKind,
+    pub entity_uuid: Option<u64>,
+    pub buff_uuid: u64,
+    pub base_id: u64,
+    pub fire_uuid: Option<u64>,
+    pub layer: Option<u64>,
+    pub create_ms: Option<u64>,
+    pub duration_ms: Option<u64>,
+    pub server_ms: Option<u64>,
+}
+
+pub fn read_varint(data: &[u8], mut pos: usize) -> Option<(u64, usize)> {
+    let mut val = 0u64;
+    let mut shift = 0u32;
+    while pos < data.len() {
+        let b = data[pos];
+        pos += 1;
+        val |= ((b & 0x7F) as u64) << shift;
+        if (b & 0x80) == 0 {
+            return Some((val, pos));
+        }
+        shift += 7;
+        if shift > 63 {
+            return None;
+        }
+    }
+    None
+}
+
+pub fn decode_fields(data: &[u8]) -> Option<Vec<(u32, PbValue<'_>)>> {
+    if data.is_empty() {
+        return None;
+    }
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < data.len() {
+        let (tag, next) = read_varint(data, pos)?;
+        pos = next;
+        let fno = (tag >> 3) as u32;
+        let wt = tag & 0x07;
+        if fno == 0 {
+            return None;
+        }
+        match wt {
+            0 => {
+                let (v, n2) = read_varint(data, pos)?;
+                pos = n2;
+                out.push((fno, PbValue::Varint(v)));
+            }
+            1 => {
+                if pos + 8 > data.len() {
+                    return None;
+                }
+                out.push((fno, PbValue::Fixed64(&data[pos..pos + 8])));
+                pos += 8;
+            }
+            2 => {
+                let (len, n2) = read_varint(data, pos)?;
+                let len = len as usize;
+                if n2 + len > data.len() {
+                    return None;
+                }
+                out.push((fno, PbValue::Bytes(&data[n2..n2 + len])));
+                pos = n2 + len;
+            }
+            5 => {
+                if pos + 4 > data.len() {
+                    return None;
+                }
+                out.push((fno, PbValue::Fixed32(&data[pos..pos + 4])));
+                pos += 4;
+            }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+pub fn extract_attrs(data: &[u8]) -> Vec<AttrEvent> {
+    let mut out = Vec::new();
+    fn walk(buf: &[u8], depth: usize, out: &mut Vec<AttrEvent>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else { return };
+        if fs.len() == 2 {
+            if let ((1, PbValue::Varint(id)), (2, PbValue::Bytes(raw))) = (&fs[0], &fs[1]) {
+                if (11000..=12999).contains(id) {
+                    if raw.is_empty() {
+                        out.push(AttrEvent {
+                            attr_id: *id as u32,
+                            value: 0,
+                        });
+                        return;
+                    }
+                    if let Some((v, end)) = read_varint(raw, 0) {
+                        if end == raw.len() {
+                            out.push(AttrEvent {
+                                attr_id: *id as u32,
+                                value: v,
+                            });
+                            return;
+                        }
+                    }
+                }
+            }
+        }
+        for (_, v) in fs {
+            if let PbValue::Bytes(b) = v {
+                if !b.is_empty() {
+                    walk(b, depth + 1, out);
+                }
+            }
+        }
+    }
+    walk(data, 0, &mut out);
+    out
+}
+
+/// 尝试将 AttrId=1 的 RawData 解码为干净的非空 UTF-8 玩家/实体昵称。
+fn decode_name_raw(raw: &[u8]) -> Option<String> {
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    // 游戏常见格式：[len_varint][utf8_bytes] 或直接 utf8_bytes
+    let candidate = if let Some((len, pos)) = read_varint(raw, 0) {
+        if (len as usize) > 0 && pos + (len as usize) == raw.len() {
+            &raw[pos..]
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    let s = std::str::from_utf8(candidate).ok()?.trim();
+    if s.is_empty() || s.len() > 48 {
+        return None;
+    }
+    if s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    // 排除看起来像纯符号或编码垃圾的极短串
+    if s.chars().count() < 1 {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// 从实体同步或 Delta 包中提取 `(entity_uuid, name)`（来源：`AttrId = 1` 或 `AttrId = 473`）。
+pub fn extract_entity_names(data: &[u8]) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    fn walk(buf: &[u8], depth: usize, cur_uid: Option<u64>, out: &mut Vec<(u64, String)>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else { return };
+        if fs.len() == 2 {
+            if let ((1, PbValue::Varint(aid)), (2, PbValue::Bytes(raw))) = (&fs[0], &fs[1]) {
+                if *aid == 1 || *aid == 473 {
+                    if let (Some(uid), Some(name)) = (cur_uid, decode_name_raw(raw)) {
+                        out.push((uid, name));
+                        return;
+                    }
+                }
+            }
+        }
+        let mut next_uid = cur_uid;
+        for (fno, val) in &fs {
+            if *fno == 1 {
+                if let PbValue::Varint(v) = *val {
+                    if is_valid_entity_uuid(v) {
+                        next_uid = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+        for (_, v) in fs {
+            if let PbValue::Bytes(b) = v {
+                if !b.is_empty() {
+                    walk(b, depth + 1, next_uid, out);
+                }
+            }
+        }
+    }
+    walk(data, 0, None, &mut out);
+    out
+}
+
+/// 从 `SyncToMeDeltaInfo (0x2E)` 提取本机玩家的权威 `entity_uuid`（实测路径：`1.1` 或 `1.1.1`）。
+pub fn extract_me_uuid(data: &[u8]) -> Option<u64> {
+    let top = decode_fields(data)?;
+    for (fno, val) in top {
+        if fno == 1 {
+            if let PbValue::Bytes(f1) = val {
+                let f1s = decode_fields(f1)?;
+                for (sfn, sval) in f1s {
+                    if sfn == 1 {
+                        match sval {
+                            PbValue::Varint(v) if is_player_uuid(v) => return Some(v),
+                            PbValue::Bytes(f11) => {
+                                if let Some(f11s) = decode_fields(f11) {
+                                    for (tfn, tval) in f11s {
+                                        if tfn == 1 {
+                                            if let PbValue::Varint(v) = tval {
+                                                if is_player_uuid(v) {
+                                                    return Some(v);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// 从 `SyncContainerData(0x15)` 或角色信息包 `0x01` 中提取 `(entity_uuid, name)`。
+/// 实测规则：`entity_uuid = (player_uid << 16) | 0x0280`。
+pub fn extract_player_info_names(method_id: u32, data: &[u8]) -> Vec<(u64, String)> {
+    let mut out = Vec::new();
+    if method_id == 0x15 {
+        // 路径 1.2: f1 = player_uid, f5 = name
+        if let Some(top) = decode_fields(data) {
+            for (fno, val) in top {
+                if fno == 1 {
+                    if let PbValue::Bytes(f1) = val {
+                        if let Some(f1s) = decode_fields(f1) {
+                            for (sfn, sval) in f1s {
+                                if sfn == 2 {
+                                    if let PbValue::Bytes(node) = sval {
+                                        if let Some(nfs) = decode_fields(node) {
+                                            let mut puid = None;
+                                            let mut name = None;
+                                            for (nfn, nv) in nfs {
+                                                match (nfn, nv) {
+                                                    (1, PbValue::Varint(x)) if x > 0 && x < 1_000_000_000 => puid = Some(x),
+                                                    (5, PbValue::Bytes(b)) => name = decode_name_raw(b),
+                                                    _ => {}
+                                                }
+                                            }
+                                            if let (Some(id), Some(nm)) = (puid, name) {
+                                                out.push(((id << 16) | 0x0280, nm));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    } else if method_id == 0x01 {
+        // 递归查找包含 f1=player_uid, f3=name, f6=level 的角色卡片节点
+        fn walk(buf: &[u8], depth: usize, out: &mut Vec<(u64, String)>) {
+            if depth > 6 {
+                return;
+            }
+            let Some(fs) = decode_fields(buf) else { return };
+            let mut f1_id = None;
+            let mut f2_id = None;
+            let mut f3_name = None;
+            let mut f6_lv = None;
+            for (fno, val) in &fs {
+                match (fno, val) {
+                    (1, PbValue::Varint(x)) => f1_id = Some(*x),
+                    (2, PbValue::Varint(x)) => f2_id = Some(*x),
+                    (3, PbValue::Bytes(b)) => f3_name = decode_name_raw(b),
+                    (6, PbValue::Varint(x)) => f6_lv = Some(*x),
+                    _ => {}
+                }
+            }
+            if let (Some(id1), Some(id2), Some(nm), Some(lv)) = (f1_id, f2_id, f3_name, f6_lv) {
+                if id1 == id2 && id1 > 0 && id1 < 1_000_000_000 && (1..=200).contains(&lv) {
+                    out.push(((id1 << 16) | 0x0280, nm));
+                    return;
+                }
+            }
+            for (_, v) in fs {
+                if let PbValue::Bytes(b) = v {
+                    if !b.is_empty() {
+                        walk(b, depth + 1, out);
+                    }
+                }
+            }
+        }
+        walk(data, 0, &mut out);
+    }
+    out
+}
+
+/// 提取实体战力评分 `(entity_uuid, score)`（来源：`AttrId = 10030`）。
+pub fn extract_entity_scores(data: &[u8]) -> Vec<(u64, u64)> {
+    let mut out = Vec::new();
+    fn walk(buf: &[u8], depth: usize, cur_uid: Option<u64>, out: &mut Vec<(u64, u64)>) {
+        if depth > 8 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else { return };
+        if fs.len() == 2 {
+            if let ((1, PbValue::Varint(10030)), (2, PbValue::Bytes(raw))) = (&fs[0], &fs[1]) {
+                if let (Some(uid), Some((score, end))) = (cur_uid, read_varint(raw, 0)) {
+                    if end == raw.len() && score > 0 && score < 10_000_000 {
+                        out.push((uid, score));
+                        return;
+                    }
+                }
+            }
+        }
+        let mut next_uid = cur_uid;
+        for (fno, val) in &fs {
+            if *fno == 1 {
+                if let PbValue::Varint(v) = *val {
+                    if is_valid_entity_uuid(v) {
+                        next_uid = Some(v);
+                        break;
+                    }
+                }
+            }
+        }
+        for (_, v) in fs {
+            if let PbValue::Bytes(b) = v {
+                if !b.is_empty() {
+                    walk(b, depth + 1, next_uid, out);
+                }
+            }
+        }
+    }
+    walk(data, 0, None, &mut out);
+    out
+}
+
+pub fn extract_damages(data: &[u8]) -> Vec<RawDamageEvent> {
+    let mut out = Vec::new();
+    fn walk(
+        buf: &[u8],
+        depth: usize,
+        p1: u32,
+        p2: u32,
+        cur_target: Option<u64>,
+        out: &mut Vec<RawDamageEvent>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else { return };
+        let mut target = cur_target;
+        // DeltaInfo 节点通常位于顶层 f1 (0x2d) 或 f1.f1 (0x2e)，其自身 f1 为受击目标 entity_uuid
+        if depth == 1 || depth == 2 {
+            for (fno, val) in &fs {
+                if *fno == 1 {
+                    if let PbValue::Varint(v) = *val {
+                        if is_valid_entity_uuid(v) {
+                            target = Some(v);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if p1 == 7 && p2 == 2 {
+            let mut dmg_type = 0u64;
+            let mut dmg6 = None;
+            let mut dmg8 = None;
+            let mut dmg9 = None;
+            let mut flag5 = 0u64;
+            let mut attacker = None;
+            let mut owner = None;
+            let mut skill_id = None;
+            let mut skill_lv = 0u64;
+            let mut elem = None;
+            for (fno, val) in &fs {
+                if let PbValue::Varint(v) = *val {
+                    match fno {
+                        4 => dmg_type = v,
+                        5 => flag5 = v,
+                        6 => dmg6 = Some(v),
+                        8 => dmg8 = Some(v),
+                        9 => dmg9 = Some(v),
+                        11 => attacker = Some(v),
+                        12 => skill_id = Some(v),
+                        13 => skill_lv = v,
+                        18 => elem = Some(v),
+                        21 => owner = Some(v),
+                        _ => {}
+                    }
+                }
+            }
+            if let (Some(damage), Some(att), Some(sk)) = (dmg6.or(dmg8).or(dmg9), attacker, skill_id) {
+                out.push(RawDamageEvent {
+                    target_uuid: target,
+                    dmg_type,
+                    damage,
+                    flag5,
+                    attacker: att,
+                    owner,
+                    skill_id: sk,
+                    skill_lv,
+                    elem,
+                });
+                return;
+            }
+        }
+        for (fno, v) in fs {
+            if let PbValue::Bytes(b) = v {
+                if !b.is_empty() {
+                    walk(b, depth + 1, p2, fno, target, out);
+                }
+            }
+        }
+    }
+    walk(data, 0, 0, 0, None, &mut out);
+    out
+}
+
+pub fn extract_buffs(data: &[u8]) -> Vec<RawBuffEvent> {
+    let mut out = Vec::new();
+    fn walk(
+        buf: &[u8],
+        depth: usize,
+        cur_entity: Option<u64>,
+        outer_buff_uuid: Option<u64>,
+        outer_server_ms: Option<u64>,
+        out: &mut Vec<RawBuffEvent>,
+    ) {
+        if depth > 8 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else { return };
+
+        let mut entity_uuid = cur_entity;
+        if depth == 1 || depth == 2 {
+            for (fno, v) in &fs {
+                if *fno == 1 {
+                    if let PbValue::Varint(id) = *v {
+                        if id > 1000 {
+                            entity_uuid = Some(id);
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 外层 BuffEffect 事件上下文：f1=type, f2=buff_uuid, f4=event_server_ms, f5=logic_effect
+        let mut f1_var = None;
+        let mut f2_var = None;
+        let mut f4_var = None;
+        let mut f2_bytes = None;
+        for (fno, v) in &fs {
+            match (fno, v) {
+                (1, PbValue::Varint(x)) => f1_var = Some(*x),
+                (2, PbValue::Varint(x)) => f2_var = Some(*x),
+                (4, PbValue::Varint(x)) => f4_var = Some(*x),
+                (2, PbValue::Bytes(b)) => f2_bytes = Some(*b),
+                _ => {}
+            }
+        }
+
+        let eff_buff_uuid = if matches!(f4_var, Some(ms) if ms > 1_600_000_000_000) {
+            f2_var.or(outer_buff_uuid)
+        } else {
+            outer_buff_uuid
+        };
+        let eff_server_ms = if matches!(f4_var, Some(ms) if ms > 1_600_000_000_000) {
+            f4_var
+        } else {
+            outer_server_ms
+        };
+
+        // EffectType=18: BuffEffectAddBuff
+        if let (Some(18), Some(raw)) = (f1_var, f2_bytes) {
+            if let Some(bfs) = decode_fields(raw) {
+                let mut buff_uuid = eff_buff_uuid.unwrap_or(0);
+                let mut base_id = None;
+                let mut fire_uuid = None;
+                let mut layer = None;
+                let mut create_ms = None;
+                let mut duration_ms = None;
+                for (fn2, v2) in bfs {
+                    if let PbValue::Varint(x) = v2 {
+                        match fn2 {
+                            1 => buff_uuid = x,
+                            2 => base_id = Some(x),
+                            6 => create_ms = Some(x),
+                            7 => fire_uuid = Some(x),
+                            8 => layer = Some(x),
+                            11 => duration_ms = Some(x),
+                            _ => {}
+                        }
+                    }
+                }
+                if let Some(bid) = base_id {
+                    out.push(RawBuffEvent {
+                        kind: BuffEventKind::Add,
+                        entity_uuid,
+                        buff_uuid,
+                        base_id: bid,
+                        fire_uuid,
+                        layer,
+                        create_ms,
+                        duration_ms,
+                        server_ms: eff_server_ms.or(create_ms),
+                    });
+                    return;
+                }
+            }
+        }
+
+        // EffectType=19: BuffEffectBuffChange -> f2={f1=layer, f2=duration_ms, f3=create_ms}
+        if let (Some(19), Some(raw)) = (f1_var, f2_bytes) {
+            if let (Some(buid), Some(cfs)) = (eff_buff_uuid, decode_fields(raw)) {
+                let mut layer = None;
+                let mut duration_ms = None;
+                let mut create_ms = None;
+                for (fn2, v2) in cfs {
+                    if let PbValue::Varint(x) = v2 {
+                        match fn2 {
+                            1 => layer = Some(x),
+                            2 => duration_ms = Some(x),
+                            3 => create_ms = Some(x),
+                            _ => {}
+                        }
+                    }
+                }
+                if layer.is_some() || duration_ms.is_some() || create_ms.is_some() {
+                    out.push(RawBuffEvent {
+                        kind: BuffEventKind::Change,
+                        entity_uuid,
+                        buff_uuid: buid,
+                        base_id: 0,
+                        fire_uuid: None,
+                        layer,
+                        create_ms,
+                        duration_ms,
+                        server_ms: eff_server_ms.or(create_ms),
+                    });
+                    return;
+                }
+            }
+        }
+
+        // BuffEventRemove: f1=2, f2=buff_uuid (varint)
+        if let (Some(2), Some(uid)) = (f1_var, f2_var) {
+            if uid > 0 && uid < 10_000_000 {
+                out.push(RawBuffEvent {
+                    kind: BuffEventKind::Remove,
+                    entity_uuid,
+                    buff_uuid: uid,
+                    base_id: 0,
+                    fire_uuid: None,
+                    layer: None,
+                    create_ms: None,
+                    duration_ms: None,
+                    server_ms: eff_server_ms,
+                });
+                return;
+            }
+        }
+
+        for (_, v) in fs {
+            if let PbValue::Bytes(b) = v {
+                if !b.is_empty() {
+                    walk(b, depth + 1, entity_uuid, eff_buff_uuid, eff_server_ms, out);
+                }
+            }
+        }
+    }
+    walk(data, 0, None, None, None, &mut out);
+    out
+}

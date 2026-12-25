@@ -1,0 +1,18 @@
+# 依赖与构建产物
+node_modules/
+dist/
+src-tauri/target/
+
+# 原始大体积游戏数据表（仅保留构建必需的 src-tauri/data/skills_table.json）
+data/raw/
+
+# 本地运行缓存、日志与抓包回放
+webview_data/
+*.log
+*.jsonl
+captures/
+
+# 本地辅助脚本与系统杂项
+重新编译.bat
+.DS_Store
+Thumbs.db

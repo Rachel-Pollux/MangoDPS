@@ -1,0 +1,37 @@
+[package]
+name = "star-rdps"
+version = "1.0.0"
+description = "芒果DPS - 星痕共鸣纯被动抓包 DPS / 协奏流 rDPS 透明悬浮窗（MIT 开源）"
+license = "MIT"
+publish = false
+edition = "2021"
+
+[lib]
+name = "star_rdps_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[features]
+custom-protocol = ["tauri/custom-protocol"]
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+zstd = "0.13"
+libloading = "0.8"
+base64 = "0.22"
+thiserror = "2"
+
+[profile.dev.package.zstd-sys]
+debug = 0
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"
