@@ -54,6 +54,12 @@ cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo
 
 编译产物位于 `src-tauri/target/release/star-rdps.exe`。
 
+## 隐私与代码签名策略
+
+- 本工具完全在本地离线运行，**零遥测、零数据收集、零联网上传**。
+- 已配置 GitHub Actions 公开可复现构建（[`.github/workflows/build.yml`](.github/workflows/build.yml)），用于后续申请免费开源 Windows 代码签名通道（当前**尚未获批或启用签名**）。
+- 完整说明见 [CODE-SIGNING-POLICY.md](CODE-SIGNING-POLICY.md)。
+
 ## 开源协议
 
 本项目基于 [MIT License](LICENSE) 开源发布。

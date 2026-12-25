@@ -1,0 +1,66 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build frontend
+        run: npm run build
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+
+      - name: Build Windows release executable
+        run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+
+      - name: Stage unsigned artifact and SHA-256 checksum
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item -LiteralPath "src-tauri/target/release/star-rdps.exe" -Destination "dist/MangoDPS.exe" -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -Path "dist/MangoDPS.exe").Hash.ToUpperInvariant()
+          "$hash  MangoDPS.exe" | Set-Content -Path "dist/SHA256.txt" -Encoding ascii -NoNewline
+
+      - name: Upload unsigned artifact
+        id: upload-unsigned-artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: MangoDPS-unsigned-windows-x64
+          path: |
+            dist/MangoDPS.exe
+            dist/SHA256.txt
+          if-no-files-found: error
