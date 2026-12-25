@@ -28,7 +28,7 @@
 3. **Microsoft Edge WebView2**（Windows 10/11 默认已内置）
 4. 游戏显示模式请设为 **「无边框窗口化」或「窗口化」**（本工具不做显卡 Hook，以透明桌面悬浮窗形式叠加）
 
-前往 [Releases](https://github.com/Rachel-Pollux/MangoDPS/releases) 下载 `芒果DPS_v1.0.0_Release.zip`，解压后双击 `芒果DPS.exe` 即可使用；若未抓到数据，请尝试右键「以管理员身份运行」。
+前往 [Releases](https://github.com/Rachel-Pollux/MangoDPS/releases) 下载 `MangoDPS_v1.0.0_Windows_x64.zip`，解压后双击 `芒果DPS.exe` 即可使用（也可直接下载 `MangoDPS_v1.0.0.exe`）；若未抓到数据，请尝试右键「以管理员身份运行」。
 
 ## 已知边界（如实说明）
 
