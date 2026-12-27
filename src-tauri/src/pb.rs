@@ -626,3 +626,248 @@ pub fn extract_buffs(data: &[u8]) -> Vec<RawBuffEvent> {
     walk(data, 0, None, None, None, &mut out);
     out
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SceneContext {
+    pub scene_id: Option<u64>,
+    pub scene_guid: String,
+}
+
+#[inline]
+pub fn is_valid_scene_guid(s: &str) -> bool {
+    let len = s.len();
+    (32..=48).contains(&len)
+        && s.contains('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn try_decode_guid(raw: &[u8]) -> Option<String> {
+    let s = std::str::from_utf8(raw).ok()?.trim();
+    if is_valid_scene_guid(s) {
+        Some(s.to_string())
+    } else {
+        None
+    }
+}
+
+/// 提取副本/场景唯一实例 `scene_guid`（实测来源：0x63335342:0x03、0x63335342:0x04、0x04a84519:0x03）。
+pub fn extract_scene_context(
+    service_uuid: Option<u64>,
+    method_id: u32,
+    data: &[u8],
+) -> Option<SceneContext> {
+    let top = decode_fields(data)?;
+    match (service_uuid, method_id) {
+        (Some(0x6333_5342), 0x03) => {
+            for (fno, val) in top {
+                if fno == 1 {
+                    if let PbValue::Bytes(f1) = val {
+                        if let Some(inner) = decode_fields(f1) {
+                            for (ifn, iv) in inner {
+                                if ifn == 7 {
+                                    if let PbValue::Bytes(raw) = iv {
+                                        if let Some(scene_guid) = try_decode_guid(raw) {
+                                            return Some(SceneContext {
+                                                scene_id: None,
+                                                scene_guid,
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Some(0x6333_5342), 0x04) => {
+            for (fno, val) in top {
+                if fno == 1 {
+                    if let PbValue::Bytes(f1) = val {
+                        if let Some(inner) = decode_fields(f1) {
+                            let mut scene_id = None;
+                            let mut scene_guid = None;
+                            for (ifn, iv) in inner {
+                                match (ifn, iv) {
+                                    (1, PbValue::Varint(x)) => scene_id = Some(x),
+                                    (2, PbValue::Bytes(raw)) => scene_guid = try_decode_guid(raw),
+                                    _ => {}
+                                }
+                            }
+                            if let Some(guid) = scene_guid {
+                                return Some(SceneContext {
+                                    scene_id,
+                                    scene_guid: guid,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        (Some(0x04A8_4519), 0x03) => {
+            for (fno, val) in top {
+                if fno == 1 {
+                    if let PbValue::Bytes(f1) = val {
+                        if let Some(inner) = decode_fields(f1) {
+                            for (ifn, iv) in inner {
+                                if ifn == 7 || ifn == 5 {
+                                    if let PbValue::Bytes(sub) = iv {
+                                        if let Some(sfields) = decode_fields(sub) {
+                                            let target_fno = if ifn == 7 { 3 } else { 7 };
+                                            for (sfn, sv) in sfields {
+                                                if sfn == target_fno {
+                                                    if let PbValue::Bytes(raw) = sv {
+                                                        if let Some(scene_guid) =
+                                                            try_decode_guid(raw)
+                                                        {
+                                                            return Some(SceneContext {
+                                                                scene_id: None,
+                                                                scene_guid,
+                                                            });
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    None
+}
+
+/// 扫描附近玩家实体的 `entity_uuid`（去重），便于开打前提前发现尚未出手的同场队友。
+pub fn extract_near_player_uuids(data: &[u8]) -> Vec<u64> {
+    let mut out = Vec::new();
+    fn walk(buf: &[u8], depth: usize, out: &mut Vec<u64>) {
+        if depth > 4 || out.len() >= 64 {
+            return;
+        }
+        let Some(fs) = decode_fields(buf) else {
+            return;
+        };
+        for (fno, val) in fs {
+            match val {
+                PbValue::Varint(v) if fno == 1 && v > 0x10000 && is_player_uuid(v) => {
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                PbValue::Bytes(b) if b.len() > 2 => walk(b, depth + 1, out),
+                _ => {}
+            }
+        }
+    }
+    walk(data, 0, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7F) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
+        encode_varint(((fno as u64) << 3) | 0, out);
+        encode_varint(v, out);
+    }
+
+    fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
+        encode_varint(((fno as u64) << 3) | 2, out);
+        encode_varint(data.len() as u64, out);
+        out.extend_from_slice(data);
+    }
+
+    #[test]
+    fn test_extract_scene_context_0x03_and_0x04() {
+        let guid = "967bd12d-0e88-4762-a352-6c27f5b7d2e5";
+
+        let mut f1_03 = Vec::new();
+        push_bytes_field(&mut f1_03, 7, guid.as_bytes());
+        let mut p03 = Vec::new();
+        push_bytes_field(&mut p03, 1, &f1_03);
+        let ctx03 = extract_scene_context(Some(0x6333_5342), 0x03, &p03).expect("应解出 0x03 guid");
+        assert_eq!(ctx03.scene_guid, guid);
+        assert_eq!(ctx03.scene_id, None);
+
+        let mut f1_04 = Vec::new();
+        push_varint_field(&mut f1_04, 1, 10);
+        push_bytes_field(&mut f1_04, 2, guid.as_bytes());
+        let mut p04 = Vec::new();
+        push_bytes_field(&mut p04, 1, &f1_04);
+        let ctx04 = extract_scene_context(Some(0x6333_5342), 0x04, &p04).expect("应解出 0x04 guid");
+        assert_eq!(ctx04.scene_guid, guid);
+        assert_eq!(ctx04.scene_id, Some(10));
+
+        let mut f7_rt = Vec::new();
+        push_bytes_field(&mut f7_rt, 3, guid.as_bytes());
+        let mut f1_rt = Vec::new();
+        push_bytes_field(&mut f1_rt, 7, &f7_rt);
+        let mut prt = Vec::new();
+        push_bytes_field(&mut prt, 1, &f1_rt);
+        let ctx_rt = extract_scene_context(Some(0x04A8_4519), 0x03, &prt).expect("应解出路由包 guid");
+        assert_eq!(ctx_rt.scene_guid, guid);
+    }
+
+    #[test]
+    fn test_extract_scene_context_from_real_capture_if_present() {
+        let path = std::path::Path::new(r"D:\xhgm\probe\captures\cap_20261224_032429.jsonl");
+        if !path.exists() {
+            return;
+        }
+        use base64::Engine;
+        let text = std::fs::read_to_string(path).expect("读取实机样本");
+        let mut dec = crate::zproto::ZProtoDecoder::new();
+        let mut got_03 = None;
+        let mut got_04 = None;
+        for line in text.lines() {
+            let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else {
+                continue;
+            };
+            let ts = v["ts"].as_f64().unwrap_or(0.0);
+            let src = v["src"].as_str().unwrap_or("");
+            let dst = v["dst"].as_str().unwrap_or("");
+            let sport = v["sport"].as_u64().unwrap_or(0) as u16;
+            let dport = v["dport"].as_u64().unwrap_or(0) as u16;
+            let seq = v["seq"].as_u64().unwrap_or(0) as u32;
+            let Some(b64) = v["b64"].as_str() else { continue };
+            let Ok(payload) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+                continue;
+            };
+            for fr in dec.feed(ts, src.to_string(), sport, dst.to_string(), dport, seq, &payload) {
+                if let Some(mid) = fr.method_id {
+                    if let Some(ctx) = extract_scene_context(fr.service_uuid, mid, &fr.body) {
+                        if fr.service_uuid == Some(0x6333_5342) && mid == 0x03 {
+                            got_03 = Some(ctx);
+                        } else if fr.service_uuid == Some(0x6333_5342) && mid == 0x04 {
+                            got_04 = Some(ctx);
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            got_03.as_ref().map(|c| c.scene_guid.as_str()),
+            Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5")
+        );
+        assert_eq!(got_04.as_ref().and_then(|c| c.scene_id), Some(10));
+        assert_eq!(
+            got_04.as_ref().map(|c| c.scene_guid.as_str()),
+            Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5")
+        );
+    }
+}

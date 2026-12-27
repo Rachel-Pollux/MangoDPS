@@ -5,9 +5,11 @@
 //! 2. 目标实体分桶（target_uuid）与真实昵称解析（AttrId=1）；
 //! 3. 动态主属性转化系数 k 自动校准（0.60 / 0.725）与手动覆盖（set_k_override）。
 
+use crate::p2p::{P2pMessage, P2pRoomContext, P2pSyncSummary, RdDeltaItem};
 use crate::pb::{
     extract_attrs, extract_buffs, extract_damages, extract_entity_names, extract_entity_scores,
-    extract_me_uuid, extract_player_info_names, is_player_uuid, BuffEventKind,
+    extract_me_uuid, extract_near_player_uuids, extract_player_info_names, extract_scene_context,
+    is_player_uuid, BuffEventKind,
 };
 use crate::skills::SkillMetaTable;
 use crate::zproto::ZProtoDecoder;
@@ -19,8 +21,10 @@ use std::io::{BufRead, BufReader};
 
 pub const SERVICE_SCENE: u64 = 0x6333_5342;
 pub const SERVICE_PLAYER_INFO: u64 = 0x254C_89A3;
+pub const SERVICE_SCENE_ROUTE: u64 = 0x04A8_4519;
 pub const MID_PLAYER_INFO: u32 = 0x01;
 pub const MID_SYNC_SCENE: u32 = 0x03;
+pub const MID_SYNC_SCENE_GUID: u32 = 0x04;
 pub const MID_SYNC_NEAR: u32 = 0x06;
 pub const MID_SYNC_CONTAINER: u32 = 0x15;
 pub const MID_SYNC_NEAR_DELTA: u32 = 0x2D;
@@ -174,6 +178,7 @@ pub struct PlayerRow {
     pub job_color: String,
     pub score: u64,
     pub is_self: bool,
+    pub is_synced: bool,
     pub total_damage: f64,
     pub dps: f64,
     pub total_heal: f64,
@@ -232,6 +237,7 @@ pub struct CombatSnapshot {
     pub event_count: u64,
     pub self_uuid: Option<String>,
     pub concerto: ConcertoStatus,
+    pub p2p_sync: P2pSyncSummary,
     pub targets: Vec<TargetSummary>,
     pub players: Vec<PlayerRow>,
     pub timeline: Vec<TimelinePoint>,
@@ -291,6 +297,15 @@ pub struct CombatEngine {
     pub entity_names: HashMap<u64, String>,
     pub entity_scores: HashMap<u64, u64>,
     pub active_concerto_buffs: HashMap<(u64, u64), ActiveBuff>, // (entity_uuid, buff_uuid) -> ActiveBuff
+    pub scene_id: Option<u64>,
+    pub scene_guid: Option<String>,
+    pub seen_scene_players: HashSet<u64>,
+    fight_start_server_ms: Option<u64>,
+    pending_outbound_deltas: HashMap<(u64, u64), f64>, // (provider_uuid, target_uuid) -> rd_gain
+    pending_outbound_confidence: String,
+    synced_peers: HashMap<u64, u64>,    // entity_uuid -> last_seen_epoch_ms
+    last_remote_seq: HashMap<u64, u64>, // sender_uuid -> max_seq
+    p2p_runtime_status: P2pSyncSummary,
     last_server_ms: Option<u64>,
     last_server_ts: Option<f64>,
     prev_k_pair: Option<(f64, f64)>, // (main_attr_total, attack_add)
@@ -328,6 +343,15 @@ impl CombatEngine {
             entity_names: HashMap::new(),
             entity_scores: HashMap::new(),
             active_concerto_buffs: HashMap::new(),
+            scene_id: None,
+            scene_guid: None,
+            seen_scene_players: HashSet::new(),
+            fight_start_server_ms: None,
+            pending_outbound_deltas: HashMap::new(),
+            pending_outbound_confidence: "exact".to_string(),
+            synced_peers: HashMap::new(),
+            last_remote_seq: HashMap::new(),
+            p2p_runtime_status: P2pSyncSummary::default(),
             last_server_ms: None,
             last_server_ts: None,
             prev_k_pair: None,
@@ -352,6 +376,9 @@ impl CombatEngine {
     pub fn reset(&mut self) {
         self.first_dmg_ts = None;
         self.last_dmg_ts = None;
+        self.fight_start_server_ms = None;
+        self.pending_outbound_deltas.clear();
+        self.pending_outbound_confidence = "exact".to_string();
         self.cov_last_ts = None;
         self.cov_last_tier = 0.0;
         self.cov_tier1_sec = 0.0;
@@ -449,6 +476,20 @@ impl CombatEngine {
     pub fn on_frame(&mut self, ts: f64, service_uuid: Option<u64>, method_id: Option<u32>, body: &[u8]) {
         let Some(mid) = method_id else { return };
 
+        // 优先提取场景实例 scene_guid / scene_id（覆盖 0x63335342:0x03/0x04 与 0x04a84519:0x03）
+        if let Some(sctx) = extract_scene_context(service_uuid, mid, body) {
+            let changed = self.scene_guid.as_deref() != Some(sctx.scene_guid.as_str());
+            if changed {
+                self.scene_guid = Some(sctx.scene_guid);
+                self.scene_id = sctx.scene_id;
+                self.seen_scene_players.clear();
+                self.synced_peers.clear();
+                self.last_remote_seq.clear();
+            } else if sctx.scene_id.is_some() {
+                self.scene_id = sctx.scene_id;
+            }
+        }
+
         // 非场景服务的角色名片包 (0x254c89a3 / 0x01) 仅提取玩家昵称
         if service_uuid == Some(SERVICE_PLAYER_INFO) && mid == MID_PLAYER_INFO {
             for (uid, name) in extract_player_info_names(mid, body) {
@@ -458,6 +499,10 @@ impl CombatEngine {
         }
 
         if service_uuid != Some(SERVICE_SCENE) {
+            return;
+        }
+
+        if mid == MID_SYNC_SCENE_GUID {
             return;
         }
 
@@ -484,10 +529,23 @@ impl CombatEngine {
 
         if matches!(mid, MID_SYNC_SCENE | MID_SYNC_NEAR | MID_SYNC_NEAR_DELTA | MID_SYNC_ME_DELTA) {
             for (uid, name) in extract_entity_names(body) {
+                if is_player_uuid(uid) && Some(uid) != self.self_uuid && self.seen_scene_players.len() < 64 {
+                    self.seen_scene_players.insert(uid);
+                }
                 self.entity_names.insert(uid, name);
             }
             for (uid, score) in extract_entity_scores(body) {
                 self.entity_scores.insert(uid, score);
+            }
+            if self.seen_scene_players.len() < 64 {
+                for uid in extract_near_player_uuids(body) {
+                    if Some(uid) != self.self_uuid {
+                        self.seen_scene_players.insert(uid);
+                        if self.seen_scene_players.len() >= 64 {
+                            break;
+                        }
+                    }
+                }
             }
         }
 
@@ -642,9 +700,15 @@ impl CombatEngine {
                 self.event_count += 1;
                 if self.first_dmg_ts.is_none() {
                     self.first_dmg_ts = Some(ts);
+                    if self.fight_start_server_ms.is_none() {
+                        self.fight_start_server_ms = self.estimated_server_ms(ts);
+                    }
                     self.cov_last_ts = Some(ts);
                     self.cov_last_tier = if cur_self_sources.is_empty() { 0.0 } else { cur_self_tier };
                 } else {
+                    if self.fight_start_server_ms.is_none() {
+                        self.fight_start_server_ms = self.estimated_server_ms(ts);
+                    }
                     self.advance_coverage(ts);
                 }
                 self.last_dmg_ts = Some(ts);
@@ -681,9 +745,17 @@ impl CombatEngine {
                             rdps_hit = (dev.damage as f64) * (est_pct / (1.0 + est_pct));
                             conf = "est".to_string();
                         }
-                        // 暂不做跨队友协奏归因：仅当光环来自自己时保留 source_uuid（避免自己给自己挂 Buff 被扣 rDPS）
-                        if sole_src == Some(effective_owner) {
-                            source_uuid = sole_src;
+                        // 跨队友协奏归因：本机视角立即归还给光环来源乐手；若来源是队友乐手，同步生成脱敏 rD 增量待 P2P 广播
+                        source_uuid = sole_src;
+                        if let Some(src) = sole_src {
+                            if rdps_hit > 0.0 && src != effective_owner {
+                                let tgt_key = dev.target_uuid.unwrap_or(0);
+                                *self
+                                    .pending_outbound_deltas
+                                    .entry((src, tgt_key))
+                                    .or_insert(0.0) += rdps_hit;
+                                self.pending_outbound_confidence = conf.clone();
+                            }
                         }
                     } else if concerto_sources.len() > 1 {
                         conf = "unsupported".to_string();
@@ -1007,6 +1079,203 @@ impl CombatEngine {
         }
     }
 
+    pub fn p2p_room_context(&self) -> Option<P2pRoomContext> {
+        let self_uuid = self.self_uuid?;
+        if !is_player_uuid(self_uuid) {
+            return None;
+        }
+        let mut combat_set: HashSet<u64> = HashSet::new();
+        for &uid in self.players.keys() {
+            if is_player_uuid(uid) && uid != self_uuid {
+                combat_set.insert(uid);
+            }
+        }
+        for b in self.active_concerto_buffs.values() {
+            if let Some(f) = b.fire_uuid {
+                if is_player_uuid(f) && f != self_uuid {
+                    combat_set.insert(f);
+                }
+            }
+        }
+        let combat_player_uuids: Vec<u64> = combat_set.iter().copied().collect();
+        let peer_player_uuids: Vec<u64> = if self.seen_scene_players.len() <= 24 {
+            let mut s = combat_set;
+            for &u in &self.seen_scene_players {
+                if u != self_uuid && is_player_uuid(u) {
+                    s.insert(u);
+                }
+            }
+            s.into_iter().collect()
+        } else {
+            combat_player_uuids.clone()
+        };
+
+        let fallback_seed = if self.scene_guid.is_none() {
+            let (srcs, _) = self.concerto_info_for_entity(Some(self_uuid));
+            let bard_uid = if srcs.len() == 1 {
+                srcs.iter().copied().next()
+            } else {
+                None
+            };
+            let top_tgt = self
+                .targets
+                .iter()
+                .max_by(|a, b| {
+                    a.1.total_damage
+                        .partial_cmp(&b.1.total_damage)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .map(|(&tid, _)| tid);
+            match (bard_uid, top_tgt) {
+                (Some(b), Some(t)) if t > 0 => Some(format!("{}:{}", b >> 16, t)),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
+        Some(P2pRoomContext {
+            self_uuid,
+            scene_guid: self.scene_guid.clone(),
+            scene_id: self.scene_id,
+            peer_player_uuids,
+            combat_player_uuids,
+            fallback_seed,
+        })
+    }
+
+    pub fn take_outbound_rd_batch(&mut self) -> Option<(u64, u64, String, Vec<RdDeltaItem>)> {
+        let self_uuid = self.self_uuid?;
+        if self.pending_outbound_deltas.is_empty() {
+            return None;
+        }
+        let mut deltas = Vec::with_capacity(self.pending_outbound_deltas.len());
+        for ((provider_uuid, target_uuid), rd_gain) in self.pending_outbound_deltas.drain() {
+            if rd_gain.is_finite() && rd_gain > 0.0 && provider_uuid != self_uuid {
+                deltas.push(RdDeltaItem {
+                    provider_uuid,
+                    target_uuid,
+                    rd_gain,
+                });
+            }
+        }
+        if deltas.is_empty() {
+            return None;
+        }
+        let server_ms = self
+            .last_dmg_ts
+            .and_then(|ts| self.estimated_server_ms(ts))
+            .or(self.last_server_ms)
+            .unwrap_or(0);
+        let conf = self.pending_outbound_confidence.clone();
+        Some((self_uuid, server_ms, conf, deltas))
+    }
+
+    pub fn set_p2p_runtime_status(
+        &mut self,
+        enabled: bool,
+        state: String,
+        room_mode: String,
+        connected_peers: usize,
+        note: String,
+    ) {
+        self.p2p_runtime_status.enabled = enabled;
+        self.p2p_runtime_status.state = state;
+        self.p2p_runtime_status.room_mode = room_mode;
+        self.p2p_runtime_status.connected_peers = connected_peers;
+        self.p2p_runtime_status.note = note;
+    }
+
+    /// 合并来自 P2P 队友的脱敏 rD 增量（含序号去重、场次时间对齐与 0.38×local_dmg 物理上界裁剪）。
+    pub fn apply_remote_p2p_message(&mut self, msg: &P2pMessage, now_epoch_ms: u64) -> bool {
+        if Some(msg.sender_uuid) == self.self_uuid || !is_player_uuid(msg.sender_uuid) {
+            return false;
+        }
+        self.synced_peers.insert(msg.sender_uuid, now_epoch_ms);
+        if msg.kind != "rd_delta" || msg.deltas.is_empty() {
+            return true;
+        }
+        if let Some(&last_seq) = self.last_remote_seq.get(&msg.sender_uuid) {
+            if msg.seq <= last_seq {
+                return false;
+            }
+        }
+        if msg.server_ms > 0 {
+            if let Some(fight_start) = self.fight_start_server_ms {
+                if msg.server_ms.saturating_add(3000) < fight_start {
+                    return false;
+                }
+            }
+        }
+        self.last_remote_seq.insert(msg.sender_uuid, msg.seq);
+
+        let local_dmg = self
+            .players
+            .get(&msg.sender_uuid)
+            .map(|p| p.total_damage)
+            .unwrap_or(0.0);
+        if local_dmg <= 0.0 {
+            return false;
+        }
+        let max_allowed = local_dmg * 0.38;
+        let mut already_recv = self
+            .players
+            .get(&msg.sender_uuid)
+            .map(|p| p.rdps_received)
+            .unwrap_or(0.0);
+
+        let mut total_applied = 0.0;
+        let latest_sec = match (self.first_dmg_ts, self.last_dmg_ts) {
+            (Some(a), Some(b)) if b >= a => Some((b - a).floor() as u32),
+            _ => None,
+        };
+
+        for d in &msg.deltas {
+            if !d.rd_gain.is_finite()
+                || d.rd_gain <= 0.0
+                || d.provider_uuid == msg.sender_uuid
+                || !is_player_uuid(d.provider_uuid)
+            {
+                continue;
+            }
+            let room_left = (max_allowed - already_recv).max(0.0);
+            if room_left <= 0.0 {
+                break;
+            }
+            let eff = d.rd_gain.min(room_left);
+            already_recv += eff;
+            total_applied += eff;
+
+            let sender = self.players.entry(msg.sender_uuid).or_default();
+            sender.rdps_received += eff;
+            sender.confidence = if msg.confidence == "est" {
+                "est".to_string()
+            } else {
+                "synced".to_string()
+            };
+            if d.target_uuid > 0 {
+                *sender.target_rdps_received.entry(d.target_uuid).or_insert(0.0) += eff;
+            }
+
+            let provider = self.players.entry(d.provider_uuid).or_default();
+            provider.rdps_given += eff;
+            if provider.confidence.is_empty() {
+                provider.confidence = "exact".to_string();
+            }
+            if d.target_uuid > 0 {
+                *provider.target_rdps_given.entry(d.target_uuid).or_insert(0.0) += eff;
+            }
+
+            if let Some(sec) = latest_sec {
+                let bucket = self.sec_buckets.entry(sec).or_default();
+                bucket.entry(msg.sender_uuid).or_default().rdps_recv += eff;
+                bucket.entry(d.provider_uuid).or_default().rdps_given += eff;
+            }
+        }
+
+        total_applied > 0.0
+    }
+
     pub fn snapshot(&self) -> CombatSnapshot {
         let duration = match (self.first_dmg_ts, self.last_dmg_ts) {
             (Some(a), Some(b)) if b > a => b - a,
@@ -1022,12 +1291,6 @@ impl CombatEngine {
             .collect();
         active_ids.sort_unstable();
         active_ids.dedup();
-
-        let note = match sources.len() {
-            0 => "未检测到协奏光环".to_string(),
-            1 => "单协奏来源（仅计算本机 rDPS）".to_string(),
-            _ => "多协奏来源（暂不拆分）".to_string(),
-        };
 
         let mut targets: Vec<TargetSummary> = self
             .targets
@@ -1100,6 +1363,7 @@ impl CombatEngine {
                     job_color: st.job_color.unwrap_or(default_color).to_string(),
                     score: *self.entity_scores.get(&uid).unwrap_or(&0),
                     is_self,
+                    is_synced: is_self || self.synced_peers.contains_key(&uid),
                     total_damage: st.total_damage,
                     dps: st.total_damage / denom,
                     total_heal: st.total_heal,
@@ -1142,6 +1406,21 @@ impl CombatEngine {
         let total_damage: f64 = rows.iter().map(|r| r.total_damage).sum();
         let total_heal: f64 = rows.iter().map(|r| r.total_heal).sum();
         let player_count = rows.len();
+        let synced_players = rows.iter().filter(|r| r.is_synced).count();
+        let note = match sources.len() {
+            0 => "未检测到协奏光环".to_string(),
+            1 => {
+                if synced_players > 1 {
+                    format!("单协奏来源（已汇总 {synced_players}/{player_count} 人）")
+                } else {
+                    "单协奏来源（仅本机精准 rDPS）".to_string()
+                }
+            }
+            _ => "多协奏来源（暂不拆分）".to_string(),
+        };
+        let mut p2p_sync = self.p2p_runtime_status.clone();
+        p2p_sync.synced_players = synced_players;
+        p2p_sync.total_players = player_count;
         let focus_uuid = self
             .self_uuid
             .or_else(|| rows.first().and_then(|r| r.uuid.parse::<u64>().ok()));
@@ -1181,6 +1460,7 @@ impl CombatEngine {
                 note,
                 coverage,
             },
+            p2p_sync,
             targets,
             players: rows,
             timeline,
@@ -1786,9 +2066,13 @@ mod tests {
         assert_eq!(me.confidence, "est", "缺 panel_attack 时应标记为 est");
         assert!(me.rdps_gain_received > 0.0, "est 分支不应输出 +0 净贡献");
         assert!(me.rdps < me.total_damage, "吃 buff 后 rDPS 应低于 aDPS");
-        assert_eq!(bard_given, 0.0, "暂不做跨队友协奏归因，不应给队友乐手累加 rdps_given");
+        assert!(
+            (bard_given - me.rdps_gain_received).abs() < 1e-6,
+            "本机吃队友协奏应归因给光环来源乐手: bard_given={bard_given}, me_recv={}",
+            me.rdps_gain_received
+        );
 
-        // 3) 模拟另一名队友也挂了协奏光环并打出 10000 伤害：暂不做队友拟合
+        // 3) 模拟另一名未装插件队友也挂了协奏光环并打出 10000 伤害：绝不在本地猜测拟合
         let teammate_uid: u64 = (1509999u64 << 16) | 0x0280;
         eng.active_concerto_buffs.insert(
             (teammate_uid, 9002),
@@ -1809,8 +2093,9 @@ mod tests {
             .iter()
             .find(|p| p.uuid == teammate_uid.to_string())
             .expect("应有队友玩家");
-        assert_eq!(tm.rdps_gain_received, 0.0, "暂不做队友拟合");
-        assert_eq!(tm.rdps, tm.total_damage, "队友 rDPS 应等于其自身总伤");
+        assert_eq!(tm.rdps_gain_received, 0.0, "未联机队友绝不在本地猜测拟合");
+        assert_eq!(tm.rdps, tm.total_damage, "未联机队友 rDPS 应等于其自身总伤");
+        assert!(!tm.is_synced, "未联机队友 is_synced 应为 false");
         assert_eq!(tm.confidence, "exact");
     }
 
@@ -1990,5 +2275,178 @@ mod tests {
         assert_eq!(eng.last_damage_ts(), None);
         eng.on_frame(10.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &dmg_pkt);
         assert_eq!(eng.last_damage_ts(), Some(10.5));
+    }
+
+    #[test]
+    fn test_p2p_delta_generation_and_remote_merge() {
+        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7F) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
+            encode_varint(((fno as u64) << 3) | 0, out);
+            encode_varint(v, out);
+        }
+        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
+            encode_varint(((fno as u64) << 3) | 2, out);
+            encode_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn build_dmg(target: u64, dmg: u64, att: u64) -> Vec<u8> {
+            let mut d = Vec::new();
+            push_varint_field(&mut d, 4, 0);
+            push_varint_field(&mut d, 6, dmg);
+            push_varint_field(&mut d, 11, att);
+            push_varint_field(&mut d, 12, 2413);
+            let mut f7 = Vec::new();
+            push_bytes_field(&mut f7, 2, &d);
+            let mut ent = Vec::new();
+            push_varint_field(&mut ent, 1, target);
+            push_bytes_field(&mut ent, 7, &f7);
+            let mut top = Vec::new();
+            push_bytes_field(&mut top, 1, &ent);
+            top
+        }
+
+        let dps_uid: u64 = (94865u64 << 16) | 0x0280;
+        let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
+        let bystander_uid: u64 = (1508424u64 << 16) | 0x0280;
+        let boss_uid: u64 = (20001u64 << 16) | 0x0040;
+
+        let mut eng_dps = CombatEngine::new();
+        eng_dps.self_uuid = Some(dps_uid);
+        eng_dps.self_uuid_confirmed = true;
+        eng_dps.active_concerto_buffs.insert(
+            (dps_uid, 1),
+            ActiveBuff {
+                base_id: BUFF_CONCERTO_AURA,
+                fire_uuid: Some(bard_uid),
+                target_uuid: Some(dps_uid),
+                layer: 1,
+                create_ms: None,
+                duration_ms: None,
+            },
+        );
+        eng_dps.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
+        let (sender_uuid, server_ms, conf, deltas) =
+            eng_dps.take_outbound_rd_batch().expect("本机吃队友协奏应产出出站 rD 增量");
+        assert_eq!(sender_uuid, dps_uid);
+        assert_eq!(deltas.len(), 1);
+        assert_eq!(deltas[0].provider_uuid, bard_uid);
+        assert_eq!(deltas[0].target_uuid, boss_uid);
+        assert!(deltas[0].rd_gain > 0.0);
+        assert!(eng_dps.take_outbound_rd_batch().is_none(), "drain 后应为空");
+
+        let mut eng_bard = CombatEngine::new();
+        eng_bard.self_uuid = Some(bard_uid);
+        eng_bard.self_uuid_confirmed = true;
+        eng_bard.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
+        eng_bard.on_frame(1.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 8000, bystander_uid));
+
+        let msg = P2pMessage {
+            version: 1,
+            kind: "rd_delta".to_string(),
+            seq: 1,
+            sender_uuid,
+            server_ms,
+            confidence: conf,
+            deltas: deltas.clone(),
+        };
+        assert!(eng_bard.apply_remote_p2p_message(&msg, 1000));
+        let snap = eng_bard.snapshot();
+        let bard = snap.players.iter().find(|p| p.uuid == bard_uid.to_string()).unwrap();
+        let dps = snap.players.iter().find(|p| p.uuid == dps_uid.to_string()).unwrap();
+        let by = snap.players.iter().find(|p| p.uuid == bystander_uid.to_string()).unwrap();
+        assert!((bard.rdps_gain_given - deltas[0].rd_gain).abs() < 1e-6);
+        assert!((dps.rdps_gain_received - deltas[0].rd_gain).abs() < 1e-6);
+        assert!(dps.is_synced);
+        assert!(!by.is_synced);
+        assert_eq!(by.rdps_gain_received, 0.0);
+        assert_eq!(snap.p2p_sync.synced_players, 2);
+        assert_eq!(snap.p2p_sync.total_players, 3);
+    }
+
+    #[test]
+    fn test_p2p_security_guards() {
+        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+            while v >= 0x80 {
+                out.push(((v as u8) & 0x7F) | 0x80);
+                v >>= 7;
+            }
+            out.push(v as u8);
+        }
+        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
+            encode_varint(((fno as u64) << 3) | 0, out);
+            encode_varint(v, out);
+        }
+        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
+            encode_varint(((fno as u64) << 3) | 2, out);
+            encode_varint(data.len() as u64, out);
+            out.extend_from_slice(data);
+        }
+        fn build_dmg(target: u64, dmg: u64, att: u64) -> Vec<u8> {
+            let mut d = Vec::new();
+            push_varint_field(&mut d, 4, 0);
+            push_varint_field(&mut d, 6, dmg);
+            push_varint_field(&mut d, 11, att);
+            push_varint_field(&mut d, 12, 2413);
+            let mut f7 = Vec::new();
+            push_bytes_field(&mut f7, 2, &d);
+            let mut ent = Vec::new();
+            push_varint_field(&mut ent, 1, target);
+            push_bytes_field(&mut ent, 7, &f7);
+            let mut top = Vec::new();
+            push_bytes_field(&mut top, 1, &ent);
+            top
+        }
+
+        let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
+        let dps_uid: u64 = (94865u64 << 16) | 0x0280;
+        let boss_uid: u64 = (20001u64 << 16) | 0x0040;
+
+        let mut eng = CombatEngine::new();
+        eng.self_uuid = Some(bard_uid);
+        eng.self_uuid_confirmed = true;
+        eng.fight_start_server_ms = Some(1_798_000_010_000);
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
+
+        // 1) 过期 server_ms 丢弃
+        let stale = P2pMessage {
+            version: 1,
+            kind: "rd_delta".to_string(),
+            seq: 1,
+            sender_uuid: dps_uid,
+            server_ms: 1_798_000_001_000,
+            confidence: "exact".to_string(),
+            deltas: vec![RdDeltaItem { provider_uuid: bard_uid, target_uuid: boss_uid, rd_gain: 500.0 }],
+        };
+        assert!(!eng.apply_remote_p2p_message(&stale, 1000));
+
+        // 2) 恶意虚报 999999 应被 0.38 * 10000 = 3800 物理上界裁剪
+        let huge = P2pMessage {
+            version: 1,
+            kind: "rd_delta".to_string(),
+            seq: 2,
+            sender_uuid: dps_uid,
+            server_ms: 1_798_000_012_000,
+            confidence: "exact".to_string(),
+            deltas: vec![RdDeltaItem { provider_uuid: bard_uid, target_uuid: boss_uid, rd_gain: 999_999.0 }],
+        };
+        assert!(eng.apply_remote_p2p_message(&huge, 1100));
+        let snap = eng.snapshot();
+        let bard = snap.players.iter().find(|p| p.uuid == bard_uid.to_string()).unwrap();
+        assert!((bard.rdps_gain_given - 3800.0).abs() < 1e-6);
+
+        // 3) 重复 seq 去重拒绝
+        assert!(!eng.apply_remote_p2p_message(&huge, 1200));
+
+        // 4) reset() 保留场景与联机态
+        eng.scene_guid = Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5".to_string());
+        eng.reset();
+        assert_eq!(eng.scene_guid.as_deref(), Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5"));
+        assert!(eng.synced_peers.contains_key(&dps_uid));
     }
 }

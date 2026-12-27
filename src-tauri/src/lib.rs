@@ -1,4 +1,5 @@
 pub mod overlay;
+pub mod p2p;
 pub mod pb;
 pub mod pcap_capture;
 pub mod rdps;
@@ -7,7 +8,10 @@ pub mod zproto;
 
 use overlay::{spawn_overlay_controller, OverlayStatePayload};
 use pcap_capture::{list_candidate_interfaces, pick_interface, run_capture_loop, NetInterface};
-use rdps::{AttrItem, CombatEngine, CombatSnapshot, MID_PLAYER_INFO, SERVICE_PLAYER_INFO, SERVICE_SCENE};
+use rdps::{
+    AttrItem, CombatEngine, CombatSnapshot, MID_PLAYER_INFO, SERVICE_PLAYER_INFO, SERVICE_SCENE,
+    SERVICE_SCENE_ROUTE,
+};
 use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -72,6 +76,8 @@ pub struct AppState {
     pub click_through: Arc<AtomicBool>,
     pub pinned: Arc<AtomicBool>,
     pub game_focused: Arc<AtomicBool>,
+    pub p2p_enabled: Arc<AtomicBool>,
+    pub p2p_stop: Arc<AtomicBool>,
 }
 
 fn build_status(
@@ -292,6 +298,8 @@ fn start_capture_inner(
                             let is_scene = fr.service_uuid == Some(SERVICE_SCENE);
                             let is_info = fr.service_uuid == Some(SERVICE_PLAYER_INFO)
                                 && fr.method_id == Some(MID_PLAYER_INFO);
+                            let is_route = fr.service_uuid == Some(SERVICE_SCENE_ROUTE)
+                                && fr.method_id == Some(0x03);
                             if is_scene {
                                 n_game += 1;
                                 if reset_gap > 0
@@ -312,7 +320,7 @@ fn start_capture_inner(
                                     }
                                 }
                             }
-                            if is_scene || is_info {
+                            if is_scene || is_info || is_route {
                                 eng.on_frame(fr.ts, fr.service_uuid, fr.method_id, &fr.body);
                             }
                         }
@@ -434,6 +442,24 @@ fn set_auto_reset_sec(state: State<'_, AppState>, sec: u64) -> Result<u64, Strin
     let clamped = sec.min(300);
     state.auto_reset_sec.store(clamped, Ordering::Relaxed);
     Ok(clamped)
+}
+
+#[tauri::command]
+fn get_p2p_enabled(state: State<'_, AppState>) -> Result<bool, String> {
+    Ok(state.p2p_enabled.load(Ordering::Relaxed))
+}
+
+#[tauri::command]
+fn set_p2p_enabled(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    enabled: bool,
+) -> Result<bool, String> {
+    state.p2p_enabled.store(enabled, Ordering::Relaxed);
+    if let Ok(eng) = state.engine.lock() {
+        let _ = app.emit("dps_update", eng.snapshot());
+    }
+    Ok(enabled)
 }
 
 #[tauri::command]
@@ -680,6 +706,8 @@ pub fn run() {
         click_through: Arc::new(AtomicBool::new(false)),
         pinned: Arc::new(AtomicBool::new(false)),
         game_focused: Arc::new(AtomicBool::new(false)),
+        p2p_enabled: Arc::new(AtomicBool::new(true)),
+        p2p_stop: Arc::new(AtomicBool::new(false)),
     };
 
     tauri::Builder::default()
@@ -707,6 +735,13 @@ pub fn run() {
                                 *g = Some(err);
                             }
                         }
+                        // 3) 启动全自动 P2P 协奏 rDPS 联机后台工作线程（默认开启）
+                        p2p::spawn_p2p_worker(
+                            Some(app.handle().clone()),
+                            st.engine.clone(),
+                            st.p2p_enabled.clone(),
+                            st.p2p_stop.clone(),
+                        );
                     }
                     Err(err) => {
                         let msg = format!(
@@ -731,6 +766,8 @@ pub fn run() {
             stop_capture,
             get_auto_reset_sec,
             set_auto_reset_sec,
+            get_p2p_enabled,
+            set_p2p_enabled,
             get_overlay_state,
             set_click_through,
             set_overlay_pin,

@@ -18,6 +18,7 @@ export interface PlayerDetail {
   job_color: string;
   score: number;
   is_self: boolean;
+  is_synced?: boolean;
   total_damage: number;
   dps: number;
   total_heal: number;

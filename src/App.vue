@@ -32,6 +32,7 @@ interface PlayerRow {
   job_color: string;
   score: number;
   is_self: boolean;
+  is_synced?: boolean;
   total_damage: number;
   dps: number;
   total_heal: number;
@@ -66,6 +67,16 @@ interface ConcertoStatus {
   coverage: ConcertoCoverage;
 }
 
+interface P2pSyncSummary {
+  enabled: boolean;
+  state: "disabled" | "waiting_scene" | "connecting" | "connected" | "error" | string;
+  room_mode: string;
+  connected_peers: number;
+  synced_players: number;
+  total_players: number;
+  note: string;
+}
+
 interface CombatSnapshot {
   source_mode: "idle" | "live" | "replay";
   combat_time_sec: number;
@@ -75,6 +86,7 @@ interface CombatSnapshot {
   event_count: number;
   self_uuid: string | null;
   concerto: ConcertoStatus;
+  p2p_sync?: P2pSyncSummary;
   targets: TargetSummary[];
   players: PlayerRow[];
   timeline: TimelinePoint[];
@@ -123,10 +135,12 @@ const SIZE_STORAGE_KEY = "mango-dps-win-size";
 const POS_STORAGE_KEY = "mango-dps-win-pos";
 const OPACITY_STORAGE_KEY = "mango-dps-opacity";
 const AUTO_RESET_STORAGE_KEY = "mango-dps-auto-reset-sec";
+const P2P_ENABLED_STORAGE_KEY = "mango-dps-p2p-enabled";
 const win = getCurrentWindow();
 const tab = ref<TabMode>("adps");
 const opacity = ref(0.84);
 const autoResetSec = ref(15);
+const p2pEnabled = ref(true);
 const customReplayPath = ref("");
 const showCustomPath = ref(false);
 const showReplaySection = ref(false);
@@ -181,6 +195,15 @@ const liveSnapshot = ref<CombatSnapshot>({
     note: "等待协奏数据",
     coverage: emptyCoverage(),
   },
+  p2p_sync: {
+    enabled: true,
+    state: "waiting_scene",
+    room_mode: "none",
+    connected_peers: 0,
+    synced_players: 0,
+    total_players: 0,
+    note: "等待进入副本/场景自动联机",
+  },
   targets: [],
   players: [],
   timeline: [],
@@ -201,6 +224,26 @@ function shortIfaceName(desc: string): string {
   if (desc.length <= 14) return desc;
   return desc.slice(0, 14) + "…";
 }
+
+const p2pBadgeText = computed(() => {
+  const s = snapshot.value.p2p_sync;
+  if (!s || !s.enabled || s.state === "disabled") return "单机";
+  if (s.connected_peers > 0 || s.synced_players > 1) {
+    return s.total_players > 0
+      ? `P2P ${s.synced_players}/${s.total_players}`
+      : `P2P ${s.connected_peers}`;
+  }
+  if (s.state === "error") return "P2P异常";
+  return "P2P待机";
+});
+
+const p2pBadgeClass = computed(() => {
+  const s = snapshot.value.p2p_sync;
+  if (!s || !s.enabled || s.state === "disabled") return "off";
+  if (s.connected_peers > 0 || s.synced_players > 1) return "on";
+  if (s.state === "error") return "err";
+  return "wait";
+});
 
 const captureStatusText = computed(() => {
   const st = captureStatus.value;
@@ -290,12 +333,6 @@ const sortedPlayers = computed(() => {
       };
     })
     .filter((p) => p.total_damage > 0 || p.rdps_gain_given > 0);
-  if (tab.value === "rdps" || tab.value === "compare") {
-    const selfList = list.filter((p) => p.is_self);
-    if (selfList.length > 0) {
-      return selfList;
-    }
-  }
   if (tab.value === "rdps") {
     list.sort((a, b) => b.rdps - a.rdps);
   } else {
@@ -494,6 +531,10 @@ async function restoreUserPrefs() {
         autoResetSec.value = Math.round(n);
       }
     }
+    const savedP2p = localStorage.getItem(P2P_ENABLED_STORAGE_KEY);
+    if (savedP2p !== null) {
+      p2pEnabled.value = savedP2p === "1" || savedP2p === "true";
+    }
     const raw = localStorage.getItem(SIZE_STORAGE_KEY);
     if (raw) {
       const saved = JSON.parse(raw) as { width?: number; height?: number };
@@ -532,6 +573,15 @@ watch(autoResetSec, async (sec) => {
   }
 });
 
+watch(p2pEnabled, async (enabled) => {
+  try {
+    localStorage.setItem(P2P_ENABLED_STORAGE_KEY, enabled ? "1" : "0");
+    await invoke("set_p2p_enabled", { enabled });
+  } catch {
+    // ignore
+  }
+});
+
 watch(tab, (next) => {
   if (next === "history") {
     refreshHistoryAndReplays();
@@ -549,6 +599,7 @@ onMounted(async () => {
   await restoreUserPrefs();
   try {
     await invoke("set_auto_reset_sec", { sec: autoResetSec.value });
+    await invoke("set_p2p_enabled", { enabled: p2pEnabled.value });
     const [snap, st, ov] = await Promise.all([
       invoke<CombatSnapshot>("get_combat_snapshot"),
       invoke<CaptureStatusPayload>("get_capture_status"),
@@ -663,6 +714,13 @@ onUnmounted(() => {
         <span v-if="sortedPlayers.length" class="count-pill">
           {{ sortedPlayers.length }}人
         </span>
+        <span
+          class="p2p-pill"
+          :class="p2pBadgeClass"
+          :title="snapshot.p2p_sync?.note || 'P2P 自动联机'"
+        >
+          {{ p2pBadgeText }}
+        </span>
       </div>
 
       <div class="tabs">
@@ -753,11 +811,23 @@ onUnmounted(() => {
                 {{ p.job }}
               </span>
               <span class="name">
+                <span
+                  v-if="!p.is_self && p.is_synced"
+                  class="sync-dot"
+                  title="已通过 P2P 自动联机同步精准 rDPS"
+                />
                 {{ p.name }}
                 <span v-if="p.score > 0" class="score-text">({{ p.score }})</span>
               </span>
               <span
-                v-if="tab === 'rdps' && (p.confidence === 'est' || p.confidence === 'unsupported')"
+                v-if="(tab === 'rdps' || tab === 'compare') && !p.is_self && !p.is_synced"
+                class="badge unsynced"
+                title="该队友未安装或未联机，自动降级显示普通 DPS"
+              >
+                仅aDPS
+              </span>
+              <span
+                v-else-if="tab === 'rdps' && (p.confidence === 'est' || p.confidence === 'unsupported')"
                 class="badge"
                 :class="p.confidence"
               >
@@ -773,7 +843,16 @@ onUnmounted(() => {
               <template v-else-if="tab === 'rdps'">
                 <span>{{ fmtNum(p.rdps) }}</span>
                 <span class="muted">{{ fmtNum(p.rdps_dps) }}</span>
-                <span class="share-text">{{ fmtShare(p.rdps, displayedTotalValue) }}</span>
+                <span
+                  class="share-text"
+                  :title="
+                    p.rdps_gain_given > 0 && snapshot.p2p_sync
+                      ? `已汇总 ${snapshot.p2p_sync.synced_players}/${snapshot.p2p_sync.total_players} 人`
+                      : undefined
+                  "
+                >
+                  {{ fmtShare(p.rdps, displayedTotalValue) }}
+                </span>
               </template>
               <template v-else-if="tab === 'heal'">
                 <span>{{ fmtNum(p.total_heal) }}</span>
@@ -872,6 +951,15 @@ onUnmounted(() => {
               />
               <span class="muted">{{ Math.round(opacity * 100) }}%</span>
             </div>
+            <div class="p2p-setting-row">
+              <label class="p2p-toggle-label">
+                <input v-model="p2pEnabled" type="checkbox" />
+                <span>自动联机汇总 rDPS</span>
+              </label>
+              <span class="p2p-setting-hint">
+                按副本 ID 全自动 P2P 配对，仅传脱敏增益增量，绝不传面板
+              </span>
+            </div>
           </section>
 
           <section v-if="replayFiles.length || showReplaySection" class="pane-section">
@@ -914,7 +1002,7 @@ onUnmounted(() => {
           </div>
 
           <div class="license-note">
-            芒果DPS v1.0.0 · MIT 开源协议 · 按 F8 / Alt+F8 切换鼠标穿透
+            芒果DPS v1.1.0 · MIT 开源协议 · 按 F8 / Alt+F8 切换鼠标穿透
           </div>
         </div>
       </template>

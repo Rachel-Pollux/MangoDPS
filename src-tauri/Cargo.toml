@@ -1,6 +1,6 @@
 [package]
 name = "star-rdps"
-version = "1.0.0"
+version = "1.1.0"
 description = "芒果DPS - 星痕共鸣纯被动抓包 DPS / 协奏流 rDPS 透明悬浮窗（MIT 开源）"
 license = "MIT"
 publish = false
@@ -24,8 +24,18 @@ zstd = "0.13"
 libloading = "0.8"
 base64 = "0.22"
 thiserror = "2"
+iroh = "1.7"
+iroh-gossip = "0.103"
+sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures-lite = "2"
+bytes = "1"
 
 [profile.dev.package.zstd-sys]
+debug = 0
+opt-level = 2
+
+[profile.dev.package.ring]
 debug = 0
 opt-level = 2
 
