@@ -37,11 +37,78 @@ fn infer_job_from_skill(skill_id: u64) -> Option<(&'static str, &'static str)> {
         1200..=1299 => Some(("冰法", "#06b6d4")),
         1400..=1499 => Some(("青岚", "#14b8a6")),
         1500..=1599 => Some(("森语", "#22c55e")),
+        1600..=1699 | 35100..=35199 | 160100..=160199 => Some(("无相", "#ef4444")),
         1700..=1799 => Some(("雷影", "#8b5cf6")),
         1900..=1999 => Some(("巨刃", "#f59e0b")),
         2200..=2299 => Some(("射手", "#10b981")),
         _ => None,
     }
+}
+
+/// 按技能中文名聚合多段/派生同名技能（如普攻 1~4 段），保留组内最高伤害的 `skill_id` 作为代表键。
+fn aggregate_skill_rows(map: &HashMap<u64, SkillStats>) -> Vec<SkillRow> {
+    struct MergedSkill {
+        rep_skill_id: u64,
+        rep_damage: f64,
+        rep_c_skill: f64,
+        total_damage: f64,
+        hits: u64,
+        crit_hits: u64,
+    }
+
+    let tbl = SkillMetaTable::global();
+    let mut grouped: HashMap<String, MergedSkill> = HashMap::new();
+    for (&skid, ss) in map {
+        let name = tbl.lookup_name(skid);
+        let entry = grouped.entry(name).or_insert(MergedSkill {
+            rep_skill_id: skid,
+            rep_damage: ss.total_damage,
+            rep_c_skill: ss.c_skill,
+            total_damage: 0.0,
+            hits: 0,
+            crit_hits: 0,
+        });
+        entry.total_damage += ss.total_damage;
+        entry.hits += ss.hits;
+        entry.crit_hits += ss.crit_hits;
+        let is_better_rep = ss.total_damage > entry.rep_damage
+            || (ss.total_damage == entry.rep_damage && skid < entry.rep_skill_id);
+        if is_better_rep {
+            entry.rep_skill_id = skid;
+            entry.rep_damage = ss.total_damage;
+            entry.rep_c_skill = ss.c_skill;
+        }
+    }
+
+    let mut list: Vec<SkillRow> = grouped
+        .into_iter()
+        .map(|(name, m)| SkillRow {
+            skill_id: m.rep_skill_id.to_string(),
+            name,
+            total_damage: m.total_damage,
+            avg_damage: if m.hits > 0 {
+                m.total_damage / m.hits as f64
+            } else {
+                0.0
+            },
+            hits: m.hits,
+            crit_hits: m.crit_hits,
+            crit_rate: if m.hits > 0 {
+                m.crit_hits as f64 / m.hits as f64
+            } else {
+                0.0
+            },
+            c_skill: m.rep_c_skill,
+        })
+        .collect();
+    list.sort_by(|a, b| {
+        b.total_damage
+            .partial_cmp(&a.total_damage)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.skill_id.cmp(&b.skill_id))
+    });
+    list
 }
 
 // 灵魂乐手·协奏流 Buff ID（已在实机 cap_20261224_015310.jsonl 中 5/5 全部命中确认）
@@ -1411,35 +1478,7 @@ impl CombatEngine {
                 } else {
                     ("未知", "#64748b")
                 };
-                let build_skill_rows = |map: &HashMap<u64, SkillStats>| -> Vec<SkillRow> {
-                    let mut list: Vec<SkillRow> = map
-                        .iter()
-                        .map(|(&skid, ss)| SkillRow {
-                            skill_id: skid.to_string(),
-                            name: SkillMetaTable::global().lookup_name(skid),
-                            total_damage: ss.total_damage,
-                            avg_damage: if ss.hits > 0 {
-                                ss.total_damage / ss.hits as f64
-                            } else {
-                                0.0
-                            },
-                            hits: ss.hits,
-                            crit_hits: ss.crit_hits,
-                            crit_rate: if ss.hits > 0 {
-                                ss.crit_hits as f64 / ss.hits as f64
-                            } else {
-                                0.0
-                            },
-                            c_skill: ss.c_skill,
-                        })
-                        .collect();
-                    list.sort_by(|a, b| {
-                        b.total_damage
-                            .partial_cmp(&a.total_damage)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    });
-                    list
-                };
+                let build_skill_rows = aggregate_skill_rows;
                 PlayerRow {
                     uuid: uid.to_string(),
                     name: self.display_name(uid, is_self),
@@ -1797,13 +1836,55 @@ mod tests {
     fn test_skill_table_lookup() {
         let tbl = SkillMetaTable::global();
         assert!(tbl.len() > 3000, "技能表条数异常: {}", tbl.len());
-        assert_eq!(tbl.lookup_name(2413), "炽热复仇");
-        assert_eq!(tbl.lookup_name(2206401), "强光打击");
-        assert_eq!(tbl.lookup_name(2301), "灵魂乐手ATK_01");
+        assert_eq!(tbl.lookup_name(2413), "炽热清算");
+        assert_eq!(tbl.lookup_name(2206401), "神圣之击");
+        assert_eq!(tbl.lookup_name(2301), "琴弦撩拨");
         assert!((tbl.lookup_c_skill(240101, 30) - 285.71).abs() < 0.1);
         assert!((tbl.lookup_c_skill(2410, 30) - 285.71).abs() < 0.1);
         assert!((tbl.lookup_c_skill(2206401, 30) - 0.0).abs() < 1e-6);
         assert!((tbl.lookup_c_skill(2301, 30) - 428.57).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_aggregate_skill_rows_merges_same_name() {
+        let mut map = HashMap::new();
+        map.insert(
+            2401,
+            SkillStats {
+                total_damage: 10000.0,
+                hits: 10,
+                crit_hits: 2,
+                c_skill: 285.71,
+            },
+        );
+        map.insert(
+            2402,
+            SkillStats {
+                total_damage: 8000.0,
+                hits: 5,
+                crit_hits: 3,
+                c_skill: 0.0,
+            },
+        );
+        map.insert(
+            2405,
+            SkillStats {
+                total_damage: 6000.0,
+                hits: 4,
+                crit_hits: 1,
+                c_skill: 285.71,
+            },
+        );
+        let rows = aggregate_skill_rows(&map);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "公正之剑");
+        assert_eq!(rows[0].skill_id, "2401");
+        assert_eq!(rows[0].hits, 15);
+        assert_eq!(rows[0].crit_hits, 5);
+        assert!((rows[0].total_damage - 18000.0).abs() < 1e-6);
+        assert!((rows[0].avg_damage - 1200.0).abs() < 1e-6);
+        assert!((rows[0].crit_rate - (5.0 / 15.0)).abs() < 1e-6);
+        assert_eq!(rows[1].name, "英勇盾击");
     }
 
     #[test]

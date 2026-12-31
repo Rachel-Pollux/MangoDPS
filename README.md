@@ -3,7 +3,7 @@
   <h1>芒果DPS (MangoDPS)</h1>
   <p>《星痕共鸣》纯被动抓包 DPS / 灵魂乐手·协奏流 rDPS 透明桌面悬浮窗</p>
   <p>
-    <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-f59e0b.svg" alt="MIT License" /></a>
+    <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-f59e0b.svg" alt="AGPL-3.0 License" /></a>
     <img src="https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-60a5fa.svg" alt="Windows" />
     <img src="https://img.shields.io/badge/Stack-Rust%20%2B%20Tauri%202%20%2B%20Vue%203-34d399.svg" alt="Tech Stack" />
   </p>
@@ -60,6 +60,14 @@ cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo
 - 已配置 GitHub Actions 公开可复现构建（[`.github/workflows/build.yml`](.github/workflows/build.yml)），用于后续申请免费开源 Windows 代码签名通道（当前**尚未获批或启用签名**）。
 - 完整说明见 [CODE-SIGNING-POLICY.md](CODE-SIGNING-POLICY.md)。
 
+## 社区数据致谢 & 自定义技能表
+
+- 技能中文名称静态表整合自以下社区开源项目（均已按 AGPL-3.0 规范署名）：
+  - [dmlgzs/StarResonanceDamageCounter](https://github.com/dmlgzs/StarResonanceDamageCounter)（AGPL-3.0）
+  - [anying1073/StarResonanceDps](https://github.com/anying1073/StarResonanceDps)（AGPL-3.0）
+- 技能倍率与固定伤害系数提取自 [PotRooms/StarResonanceData](https://github.com/PotRooms/StarResonanceData)。
+- **外置热覆盖**：在 `芒果DPS.exe` 同级目录放置 `skill_names.json`（支持扁平 `{"2301": "琴弦撩拨"}` 或对象 `{"2301": {"name": "琴弦撩拨"}}` 格式），启动时会自动覆盖或新增技能显示名称，**不影响**内置的倍率与固定伤害系数。
+
 ## 开源协议
 
-本项目基于 [MIT License](LICENSE) 开源发布。
+本项目基于 [GNU AGPL v3.0](LICENSE) 开源发布。

@@ -1,8 +1,8 @@
 [package]
 name = "star-rdps"
 version = "1.1.0"
-description = "芒果DPS - 星痕共鸣纯被动抓包 DPS / 协奏流 rDPS 透明悬浮窗（MIT 开源）"
-license = "MIT"
+description = "芒果DPS - 星痕共鸣纯被动抓包 DPS / 协奏流 rDPS 透明悬浮窗（AGPL-3.0 开源）"
+license = "AGPL-3.0-only"
 publish = false
 edition = "2021"
 

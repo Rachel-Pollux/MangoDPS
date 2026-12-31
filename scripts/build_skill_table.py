@@ -1,12 +1,16 @@
 """
-从 PotRooms/StarResonanceData 的 ztable JSON 中提取精简内置技能静态表：
+生成精简内置技能静态表：
   src-tauri/data/skills_table.json
 
-每个 skill_id (TypeEnum) 条目包含：
-  name:   技能中文名（优先 DamageAttrTable.Name / SkillTable.NameDesign / SkillTable.Name）
-  rate:   满阶（6阶突破）倍率（PVEDamageRadio[-1] / 10000.0，例如 1.4 表示 140%）
-  fixed:  逐级固定伤害数组（PVEFixedParameter，索引 lv-1；为空表示无固定伤害 C_skill=0）
-  c30:    Lv.30 时的等效稀释项 fixed[-1] / rate（便于快速查阅）
+数据源与名称优先级（从高到低）：
+  1. dmlgzs/StarResonanceDamageCounter  tables/skill_names_new.json  (最新赛季全职业含无相/赤红 + 幻想校正)
+  2. anying1073/StarResonanceDps        skills.zh-CN.json            (15,000+ 全量中文技能/Buff/子效果/治疗表)
+  3. dmlgzs/StarResonanceDamageCounter  tables/skill_names.json      (补充老版本少量条目)
+  4. 本地 PotRooms/StarResonanceData 的 DamageAttrTable.json / SkillTable.json（仅兜底，忽略 "场地标记01"）
+
+数值保留原则：
+  - 完整保留 DamageAttrTable.json 提取的全部 rate / fixed 数组，确保 rDPS C_skill 计算零退化。
+  - 体积优化：仅当 rate > 0.0 或 fixed 非空时输出相应字段（Rust 端 SkillMeta 已启用 #[serde(default)]）。
 """
 
 from __future__ import annotations
@@ -19,16 +23,70 @@ ROOT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 RAW_DIR = os.path.join(ROOT_DIR, "data", "raw")
 OUT_PATH = os.path.join(ROOT_DIR, "src-tauri", "data", "skills_table.json")
 
+PLACEHOLDER_NAMES = {"场地标记01"}
+
+
+def load_json(path: str) -> Dict[str, Any]:
+    with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, dict):
+        raise ValueError(f"期望 JSON 对象: {path}")
+    return data
+
+
+def load_name_map(filename: str) -> Dict[str, str]:
+    path = os.path.join(RAW_DIR, filename)
+    raw = load_json(path)
+    out: Dict[str, str] = {}
+    for k, v in raw.items():
+        if not isinstance(k, str) or not k.isdigit():
+            continue
+        name = ""
+        if isinstance(v, str):
+            name = v.strip()
+        elif isinstance(v, dict):
+            val = v.get("name")
+            if isinstance(val, str):
+                name = val.strip()
+        if name and name not in PLACEHOLDER_NAMES:
+            out[k] = name
+    return out
+
+
+def clean_fallback_name(val: Any) -> str:
+    if not isinstance(val, str):
+        return ""
+    s = val.strip()
+    if not s or s in PLACEHOLDER_NAMES:
+        return ""
+    return s
+
 
 def main() -> None:
-    with open(os.path.join(RAW_DIR, "DamageAttrTable.json"), "r", encoding="utf-8") as f:
-        dmg_tbl: Dict[str, Any] = json.load(f)
-    with open(os.path.join(RAW_DIR, "SkillTable.json"), "r", encoding="utf-8") as f:
-        sk_tbl: Dict[str, Any] = json.load(f)
+    dmg_tbl = load_json(os.path.join(RAW_DIR, "DamageAttrTable.json"))
+    sk_tbl = load_json(os.path.join(RAW_DIR, "SkillTable.json"))
 
-    # 收集每个 TypeEnum 下包含有效 PVEDamageRadio 的代表条目
+    # 社区中文名映射表（按优先级排列：高 -> 低）
+    name_sources = [
+        ("dmlgzs_skill_names_new.json", load_name_map("dmlgzs_skill_names_new.json")),
+        ("anying_skills_zh_cn.json", load_name_map("anying_skills_zh_cn.json")),
+        ("dmlgzs_skill_names.json", load_name_map("dmlgzs_skill_names.json")),
+    ]
+    for fname, mp in name_sources:
+        print(f"已加载社区名称表 {fname}: {len(mp)} 条")
+
+    def resolve_community_name(skill_id: str) -> str:
+        for _, mp in name_sources:
+            nm = mp.get(skill_id)
+            if nm:
+                return nm
+        return ""
+
+    # 1. 从 DamageAttrTable 提取每个 TypeEnum 下的最佳 rate / fixed
     by_skill: Dict[str, Dict[str, Any]] = {}
     for _, row in dmg_tbl.items():
+        if not isinstance(row, dict):
+            continue
         te = row.get("TypeEnum")
         if not te:
             continue
@@ -40,60 +98,86 @@ def main() -> None:
         base_rate = ratios[-1] / 10000.0
         if base_rate <= 0:
             continue
-        dmg_name = (row.get("Name") or "").strip()
-        sk_row = sk_tbl.get(key) or {}
-        sk_name = (sk_row.get("NameDesign") or sk_row.get("Name") or "").strip()
-        name = sk_name or dmg_name
+
+        dmg_name = clean_fallback_name(row.get("Name"))
+        sk_row = sk_tbl.get(key) if isinstance(sk_tbl.get(key), dict) else {}
+        sk_name = clean_fallback_name(sk_row.get("Name")) or clean_fallback_name(sk_row.get("NameDesign"))
+        fallback_name = sk_name or dmg_name
 
         cur = by_skill.get(key)
-        # 优先选择有 fixed 数组且 length 更完整、有名字的条目
-        score = (1 if fixed else 0, len(fixed), 1 if name else 0)
+        # 与旧版保持完全一致的优选规则，确保 rate / fixed 数值零退化
+        orig_dmg_name = (row.get("Name") or "").strip()
+        orig_sk_name = ((sk_row.get("NameDesign") or sk_row.get("Name") or "")).strip()
+        orig_name = orig_sk_name or orig_dmg_name
+        score = (1 if fixed else 0, len(fixed), 1 if orig_name else 0)
         if cur is None or score > cur["_score"]:
-            c30 = round(fixed[-1] / base_rate, 2) if fixed else 0.0
             by_skill[key] = {
-                "name": name,
+                "fallback_name": fallback_name,
                 "rate": round(base_rate, 4),
                 "fixed": fixed,
-                "c30": c30,
                 "_score": score,
             }
 
-    # 补充 SkillTable 中纯名称但不在 DamageAttrTable 中的条目
-    for key, sk_row in sk_tbl.items():
-        if key not in by_skill:
-            name = (sk_row.get("NameDesign") or sk_row.get("Name") or "").strip()
-            if name:
-                by_skill[key] = {
-                    "name": name,
-                    "rate": 0.0,
-                    "fixed": [],
-                    "c30": 0.0,
-                    "_score": (0, 0, 1),
-                }
+    # 2. 合并所有技能 ID 集合（DamageAttrTable + SkillTable + 3 份社区中文表）
+    all_ids = set(by_skill.keys())
+    for k in sk_tbl.keys():
+        if isinstance(k, str) and k.isdigit():
+            all_ids.add(k)
+    for _, mp in name_sources:
+        all_ids.update(mp.keys())
 
-    # 移除内部评分字段
+    # 3. 合成最终精简条目
     out: Dict[str, Any] = {}
-    for k in sorted(by_skill.keys(), key=lambda x: int(x) if x.isdigit() else 0):
-        v = by_skill[k]
-        out[k] = {
-            "name": v["name"],
-            "rate": v["rate"],
-            "fixed": v["fixed"],
-        }
+    community_hit = 0
+    for key in sorted(all_ids, key=lambda x: int(x)):
+        math_entry = by_skill.get(key)
+        rate = math_entry["rate"] if math_entry else 0.0
+        fixed = math_entry["fixed"] if math_entry else []
+
+        name = resolve_community_name(key)
+        if name:
+            community_hit += 1
+        elif math_entry:
+            name = math_entry["fallback_name"]
+        else:
+            sk_row = sk_tbl.get(key)
+            if isinstance(sk_row, dict):
+                name = clean_fallback_name(sk_row.get("Name")) or clean_fallback_name(sk_row.get("NameDesign"))
+
+        # 跳过既无名称又无数值的空条目
+        if not name and rate <= 0.0 and not fixed:
+            continue
+
+        entry: Dict[str, Any] = {"name": name}
+        if rate > 0.0 or fixed:
+            entry["rate"] = rate
+        if fixed:
+            entry["fixed"] = fixed
+        out[key] = entry
 
     os.makedirs(os.path.dirname(OUT_PATH), exist_ok=True)
     with open(OUT_PATH, "w", encoding="utf-8") as f:
         json.dump(out, f, ensure_ascii=False, separators=(",", ":"))
 
     size_kb = os.path.getsize(OUT_PATH) / 1024.0
-    print(f"生成成功: {OUT_PATH} ({size_kb:.1f} KB, 共 {len(out)} 条技能)")
-    for check_id in ["240101", "2401", "2410", "2412", "2413", "2206401", "2301", "55342"]:
-        item = out.get(check_id)
+    print(f"生成成功: {OUT_PATH} ({size_kb:.1f} KB, 共 {len(out)} 条技能, 社区中文命中 {community_hit} 条)")
+
+    check_ids = [
+        "1241", "1601", "35107",
+        "2301", "2306", "2312", "2313", "2314",
+        "2401", "2405", "2407", "2410", "2412", "2413", "2450", "240101",
+        "2206401", "2206460",
+        "55341", "55342", "2031110",
+    ]
+    for cid in check_ids:
+        item = out.get(cid)
         if item:
-            rate = item["rate"]
-            fx = item["fixed"]
+            rate = item.get("rate", 0.0)
+            fx = item.get("fixed", [])
             c30 = round(fx[-1] / rate, 2) if (fx and rate > 0) else 0.0
-            print(f"  [{check_id}] name={item['name']!r} rate={rate} fixed_lv30={fx[-1] if fx else 0} c30={c30}")
+            print(f"  [{cid:>7}] name={item['name']!r} rate={rate} fixed_lv30={fx[-1] if fx else 0} c30={c30}")
+        else:
+            print(f"  [{cid:>7}] <MISSING>")
 
 
 if __name__ == "__main__":

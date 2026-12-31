@@ -1030,7 +1030,7 @@ onUnmounted(() => {
           </div>
 
           <div class="license-note">
-            芒果DPS v{{ appVersion }} · MIT 开源协议 · 按 Alt+F8 切换鼠标穿透
+            芒果DPS v{{ appVersion }} · AGPL-3.0 开源协议 · 按 Alt+F8 切换鼠标穿透
           </div>
         </div>
       </template>

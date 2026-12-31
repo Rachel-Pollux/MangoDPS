@@ -3,7 +3,7 @@
 ## English
 
 ### Project Purpose & Non-Invasive Design
-**MangoDPS (芒果DPS)** is an MIT-licensed, open-source, read-only desktop DPS / local rDPS overlay for *Blue Protocol: Star Resonance* (*星痕共鸣*).
+**MangoDPS (芒果DPS)** is an AGPL-3.0-licensed, open-source, read-only desktop DPS / local rDPS overlay for *Blue Protocol: Star Resonance* (*星痕共鸣*).
 
 - It captures **only local network traffic** passively via **Npcap** (`wpcap.dll`).
 - It **never** reads or writes game memory, injects DLLs, hooks DirectX/graphics APIs, modifies game files, or bypasses any anti-cheat or security control.
@@ -31,7 +31,7 @@ All release binaries submitted for code signing must be manually approved by the
 ## 简体中文
 
 ### 项目定位与无侵入设计
-**芒果DPS (MangoDPS)** 是一款基于 MIT 协议开源的《星痕共鸣》纯被动抓包 DPS / 本机协奏流 rDPS 透明桌面悬浮窗。
+**芒果DPS (MangoDPS)** 是一款基于 AGPL-3.0 协议开源的《星痕共鸣》纯被动抓包 DPS / 本机协奏流 rDPS 透明桌面悬浮窗。
 
 - 仅通过 **Npcap**（`wpcap.dll`）只读旁路捕获**本地网络流量**；
 - **绝不**读取或修改游戏内存、注入 DLL、Hook 显卡/图形接口、修改游戏文件，亦不绕过任何反作弊或安全机制；

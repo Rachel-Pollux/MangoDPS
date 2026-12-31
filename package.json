@@ -2,7 +2,7 @@
   "name": "mango-dps",
   "private": true,
   "version": "1.1.0",
-  "license": "MIT",
+  "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite",
