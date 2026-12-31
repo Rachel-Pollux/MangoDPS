@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 内置静态技能数据表（编译期嵌入 `data/skills_table.json`，零外置文件依赖），
 //! 并支持启动时从 exe 同级目录 / 当前工作目录热加载外置 `skill_names.json` 覆盖或新增技能名。
 //!

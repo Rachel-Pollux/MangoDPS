@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 《星痕共鸣》战斗统计状态机、灵魂乐手·协奏流 rDPS 引擎与离线 JSONL 回放器。
 //!
 //! 本版已实现：

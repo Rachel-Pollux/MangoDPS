@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 pub mod overlay;
 pub mod p2p;
 pub mod pb;

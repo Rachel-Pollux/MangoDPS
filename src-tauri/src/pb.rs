@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 纯 Rust 无 Schema Protobuf Wire Format 解码器，提取实机已验证的 Attr / Damage / Buff / 昵称 事件。
 
 #[derive(Debug, Clone)]
@@ -496,7 +497,7 @@ pub fn extract_buffs(data: &[u8]) -> Vec<RawBuffEvent> {
             for (fno, v) in &fs {
                 if *fno == 1 {
                     if let PbValue::Varint(id) = *v {
-                        if id > 1000 {
+                        if is_valid_entity_uuid(id) {
                             entity_uuid = Some(id);
                             break;
                         }
@@ -603,9 +604,14 @@ pub fn extract_buffs(data: &[u8]) -> Vec<RawBuffEvent> {
             }
         }
 
-        // BuffEventRemove: f1=2, f2=buff_uuid (varint)
+        // BuffEventRemove: f1=2, f2=buff_uuid (varint)，交叉校验 entity_uuid 与外层 server_ms，避免无关子消息误删 Buff
         if let (Some(2), Some(uid)) = (f1_var, f2_var) {
-            if uid > 0 && uid < 10_000_000 {
+            if f2_bytes.is_none()
+                && entity_uuid.is_some()
+                && eff_server_ms.is_some()
+                && uid > 0
+                && uid < 10_000_000
+            {
                 out.push(RawBuffEvent {
                     kind: BuffEventKind::Remove,
                     entity_uuid,
@@ -927,5 +933,86 @@ mod tests {
             got_04.as_ref().map(|c| c.scene_guid.as_str()),
             Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5")
         );
+    }
+
+    #[test]
+    fn test_extract_buffs_rejects_fake_entity_and_orphan_remove() {
+        let real_player: u64 = 6_217_073_280; // (uuid >> 6) & 0x3FF == 10
+        let fake_id: u64 = 55_341; // > 1000 但非合法实体 UUID
+        let server_ms: u64 = 1_798_042_000_000;
+
+        // 1) depth=1 为合法玩家，depth=2 含干扰 f1=55341，内部为 Add(f1=18)
+        let mut add_body = Vec::new();
+        push_varint_field(&mut add_body, 1, 77);
+        push_varint_field(&mut add_body, 2, 2_207_252);
+        push_varint_field(&mut add_body, 6, server_ms);
+        push_varint_field(&mut add_body, 7, real_player);
+        push_varint_field(&mut add_body, 8, 1);
+        push_varint_field(&mut add_body, 11, 1500);
+
+        let mut add_ev = Vec::new();
+        push_varint_field(&mut add_ev, 1, 18);
+        push_bytes_field(&mut add_ev, 2, &add_body);
+
+        let mut d2_noise = Vec::new();
+        push_varint_field(&mut d2_noise, 1, fake_id);
+        push_bytes_field(&mut d2_noise, 5, &add_ev);
+
+        let mut d1_wrap = Vec::new();
+        push_varint_field(&mut d1_wrap, 1, real_player);
+        push_bytes_field(&mut d1_wrap, 2, &d2_noise);
+
+        let mut root_add = Vec::new();
+        push_bytes_field(&mut root_add, 1, &d1_wrap);
+
+        let added = extract_buffs(&root_add);
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].kind, BuffEventKind::Add);
+        assert_eq!(
+            added[0].entity_uuid,
+            Some(real_player),
+            "干扰整数 55341 不得覆写合法实体 UUID"
+        );
+        assert_eq!(added[0].base_id, 2_207_252);
+
+        // 2) 孤立伪造 Remove（无 entity_uuid / 无 server_ms）必须被忽略
+        let mut orphan_rm = Vec::new();
+        push_varint_field(&mut orphan_rm, 1, 2);
+        push_varint_field(&mut orphan_rm, 2, 77);
+        assert!(
+            extract_buffs(&orphan_rm).is_empty(),
+            "无上下文的孤立 Remove 不得被接受"
+        );
+
+        let mut no_ts_inner = Vec::new();
+        push_varint_field(&mut no_ts_inner, 1, 2);
+        push_varint_field(&mut no_ts_inner, 2, 77);
+        let mut no_ts_d1 = Vec::new();
+        push_varint_field(&mut no_ts_d1, 1, real_player);
+        push_bytes_field(&mut no_ts_d1, 2, &no_ts_inner);
+        let mut no_ts_root = Vec::new();
+        push_bytes_field(&mut no_ts_root, 1, &no_ts_d1);
+        assert!(
+            extract_buffs(&no_ts_root).is_empty(),
+            "无外层 server_ms 时间戳的 Remove 不得被接受"
+        );
+
+        // 3) 合法 Remove（合法 entity_uuid + server_ms + f1=2, f2=77）必须正确提取
+        let mut valid_rm_ev = Vec::new();
+        push_varint_field(&mut valid_rm_ev, 1, 2);
+        push_varint_field(&mut valid_rm_ev, 2, 77);
+        push_varint_field(&mut valid_rm_ev, 4, server_ms);
+        let mut valid_rm_d1 = Vec::new();
+        push_varint_field(&mut valid_rm_d1, 1, real_player);
+        push_bytes_field(&mut valid_rm_d1, 2, &valid_rm_ev);
+        let mut valid_rm_root = Vec::new();
+        push_bytes_field(&mut valid_rm_root, 1, &valid_rm_d1);
+
+        let removed = extract_buffs(&valid_rm_root);
+        assert_eq!(removed.len(), 1);
+        assert_eq!(removed[0].kind, BuffEventKind::Remove);
+        assert_eq!(removed[0].entity_uuid, Some(real_player));
+        assert_eq!(removed[0].buff_uuid, 77);
+        assert_eq!(removed[0].server_ms, Some(server_ms));
     }
 }

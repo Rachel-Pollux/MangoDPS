@@ -65,9 +65,11 @@ cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo
 - 技能中文名称静态表整合自以下社区开源项目（均已按 AGPL-3.0 规范署名）：
   - [dmlgzs/StarResonanceDamageCounter](https://github.com/dmlgzs/StarResonanceDamageCounter)（AGPL-3.0）
   - [anying1073/StarResonanceDps](https://github.com/anying1073/StarResonanceDps)（AGPL-3.0）
-- 技能倍率与固定伤害系数提取自 [PotRooms/StarResonanceData](https://github.com/PotRooms/StarResonanceData)。
+- 技能倍率与固定伤害系数提取自 [PotRooms/StarResonanceData](https://github.com/PotRooms/StarResonanceData)（游戏客户端静态数据解包仓，源仓未声明独立开源协议，本项目仅用于提取客观技能倍率与固定伤害参数）。
 - **外置热覆盖**：在 `芒果DPS.exe` 同级目录放置 `skill_names.json`（支持扁平 `{"2301": "琴弦撩拨"}` 或对象 `{"2301": {"name": "琴弦撩拨"}}` 格式），启动时会自动覆盖或新增技能显示名称，**不影响**内置的倍率与固定伤害系数。
 
 ## 开源协议
+
+Copyright (C) 2026 Rachel-Pollux (MangoDPS)
 
 本项目基于 [GNU AGPL v3.0](LICENSE) 开源发布。

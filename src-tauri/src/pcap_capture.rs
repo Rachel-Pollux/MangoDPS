@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 零 Npcap SDK 依赖的实时抓包模块（通过 libloading 动态加载 wpcap.dll）。
 
 use libloading::{Library, Symbol};

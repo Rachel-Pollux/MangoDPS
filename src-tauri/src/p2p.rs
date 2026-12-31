@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! 零自建服务器、零手动口令的全自动 P2P 协奏 rDPS 联机层。
 //!
 //! 方案（经 Phase 0.5 国内实机网络验证）：

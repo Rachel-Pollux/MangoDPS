@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-only
 //! BPSR TCP 流重组与 ZProto 二进制帧解析器（含 Zstd 解压、非游戏流熔断与空闲流淘汰）。
 
 use std::collections::{BTreeMap, HashMap};

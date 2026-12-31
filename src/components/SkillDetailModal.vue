@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
 import DpsChart, { type TimelinePoint } from "./DpsChart.vue";
