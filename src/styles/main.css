@@ -1361,6 +1361,12 @@ button:focus-visible {
   flex-shrink: 0;
 }
 
+.menu-trigger-btn.dummy-btn.frozen {
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(74, 222, 128, 0.65);
+  color: #bbf7d0;
+}
+
 .dummy-banner {
   display: flex;
   align-items: center;
@@ -1371,6 +1377,33 @@ button:focus-visible {
   border-bottom: 1px solid rgba(251, 191, 36, 0.35);
   color: #fde68a;
   gap: 8px;
+}
+
+.dummy-banner.frozen {
+  background: rgba(22, 163, 74, 0.24);
+  border-bottom-color: rgba(74, 222, 128, 0.52);
+  color: #dcfce7;
+  font-weight: 600;
+}
+
+.dummy-remain {
+  font-variant-numeric: tabular-nums;
+  color: #fef08a;
+}
+
+.dummy-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.dummy-retry-btn {
+  padding: 1px 6px;
+  font-size: 10px;
+  background: rgba(34, 197, 94, 0.28);
+  border-color: rgba(74, 222, 128, 0.55);
+  color: #dcfce7;
 }
 
 .dummy-exit-btn {

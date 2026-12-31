@@ -249,6 +249,7 @@ pub struct SkillRow {
 /// 协会两个常用单木桩的静态实体编号（`target_uuid >> 16`），已通过本地实机抓包 `cap_20261224_035342.jsonl` 确认。
 pub const GUILD_DUMMY_ELITE_ENEMY_UID: u64 = 75; // 精英敌方木桩（中桩，模板 115）
 pub const GUILD_DUMMY_ELITE_GUARD_UID: u64 = 179; // 精英守护木桩（T 桩，模板 122）
+pub const DUMMY_DURATION_SEC: f64 = 180.0; // 协会打桩模式固定限时 3 分钟，到点自动冻结
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum DummyMode {
@@ -377,6 +378,8 @@ pub struct CombatSnapshot {
     pub timeline: Vec<TimelinePoint>,
     pub dummy_mode: String,
     pub locked_dummy_name: Option<String>,
+    pub dummy_frozen: bool,
+    pub dummy_remaining_sec: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -470,6 +473,8 @@ pub struct CombatEngine {
     pub event_count: u64,
     dummy_mode: DummyMode,
     locked_dummy_uid: Option<u64>,
+    dummy_frozen: bool,
+    dummy_started_instant: Option<std::time::Instant>,
     players: HashMap<u64, PlayerStats>,
     targets: HashMap<u64, TargetStats>,
     sec_buckets: BTreeMap<u32, HashMap<u64, SecDamage>>,
@@ -519,6 +524,8 @@ impl CombatEngine {
             event_count: 0,
             dummy_mode: DummyMode::Off,
             locked_dummy_uid: None,
+            dummy_frozen: false,
+            dummy_started_instant: None,
             players: HashMap::new(),
             targets: HashMap::new(),
             sec_buckets: BTreeMap::new(),
@@ -539,6 +546,8 @@ impl CombatEngine {
         self.cov_tier3_sec = 0.0;
         self.event_count = 0;
         self.locked_dummy_uid = None;
+        self.dummy_frozen = false;
+        self.dummy_started_instant = None;
         self.players.clear();
         self.targets.clear();
         self.sec_buckets.clear();
@@ -550,10 +559,48 @@ impl CombatEngine {
     pub fn set_dummy_mode(&mut self, mode: DummyMode) {
         self.dummy_mode = mode;
         self.locked_dummy_uid = None;
+        self.dummy_frozen = false;
+        self.dummy_started_instant = None;
     }
 
     pub fn dummy_mode(&self) -> DummyMode {
         self.dummy_mode
+    }
+
+    pub fn is_dummy_frozen(&self) -> bool {
+        self.dummy_frozen
+    }
+
+    pub fn has_dummy_started(&self) -> bool {
+        self.dummy_mode != DummyMode::Off && self.first_dmg_ts.is_some()
+    }
+
+    fn freeze_dummy_at_limit(&mut self) -> bool {
+        if self.dummy_mode == DummyMode::Off || self.dummy_frozen {
+            return false;
+        }
+        let Some(first_ts) = self.first_dmg_ts else {
+            return false;
+        };
+        let end_ts = first_ts + DUMMY_DURATION_SEC;
+        self.advance_coverage(end_ts);
+        self.last_dmg_ts = Some(end_ts);
+        self.dummy_frozen = true;
+        true
+    }
+
+    /// 供后台定时线程调用：实时打桩模式下即使停手无新伤害包，到满 180 秒也准时冻结。
+    pub fn tick_dummy_wall_clock(&mut self) -> bool {
+        if self.dummy_mode == DummyMode::Off || self.dummy_frozen || self.source_mode != "live" {
+            return false;
+        }
+        if self
+            .dummy_started_instant
+            .is_some_and(|st| st.elapsed().as_secs_f64() >= DUMMY_DURATION_SEC)
+        {
+            return self.freeze_dummy_at_limit();
+        }
+        false
     }
 
     pub fn last_damage_ts(&self) -> Option<f64> {
@@ -822,6 +869,16 @@ impl CombatEngine {
         }
 
         if mid == MID_SYNC_NEAR_DELTA || mid == MID_SYNC_ME_DELTA {
+            if self.dummy_mode != DummyMode::Off && !self.dummy_frozen {
+                if let Some(first_ts) = self.first_dmg_ts {
+                    if ts - first_ts >= DUMMY_DURATION_SEC {
+                        self.freeze_dummy_at_limit();
+                    }
+                }
+            }
+            if self.dummy_frozen {
+                return;
+            }
             for dev in extract_damages(body) {
                 let effective_owner = dev.owner.filter(|&o| o > 0).unwrap_or(dev.attacker);
                 if effective_owner == 0 || dev.damage == 0 {
@@ -899,6 +956,9 @@ impl CombatEngine {
                 self.event_count += 1;
                 if self.first_dmg_ts.is_none() {
                     self.first_dmg_ts = Some(ts);
+                    if self.dummy_mode != DummyMode::Off {
+                        self.dummy_started_instant = Some(std::time::Instant::now());
+                    }
                     if self.fight_start_server_ms.is_none() {
                         self.fight_start_server_ms = self.estimated_server_ms(ts);
                     }
@@ -1494,8 +1554,8 @@ impl CombatEngine {
             return false;
         }
         self.synced_peers.insert(msg.sender_uuid, now_epoch_ms);
-        if msg.kind != "rd_delta" || msg.deltas.is_empty() {
-            return true;
+        if self.dummy_frozen || msg.kind != "rd_delta" || msg.deltas.is_empty() {
+            return !self.dummy_frozen;
         }
 
         // P1-02: 若对方重连换了新的非零 session_nonce，则允许 seq 重新从 1 开始
@@ -1548,10 +1608,34 @@ impl CombatEngine {
     }
 
     pub fn snapshot(&self) -> CombatSnapshot {
-        let duration = match (self.first_dmg_ts, self.last_dmg_ts) {
-            (Some(a), Some(b)) if b > a => b - a,
-            (Some(_), Some(_)) => 1.0,
-            _ => 0.0,
+        let (duration, dummy_remaining_sec) = if self.dummy_mode != DummyMode::Off {
+            match self.first_dmg_ts {
+                None => (0.0, Some(DUMMY_DURATION_SEC)),
+                Some(_) if self.dummy_frozen => (DUMMY_DURATION_SEC, Some(0.0)),
+                Some(first_ts) => {
+                    let pkt_dur = self
+                        .last_dmg_ts
+                        .map(|b| (b - first_ts).max(0.0))
+                        .unwrap_or(0.0);
+                    let elapsed = if self.source_mode == "live" {
+                        let wall_dur = self
+                            .dummy_started_instant
+                            .map(|st| st.elapsed().as_secs_f64())
+                            .unwrap_or(0.0);
+                        pkt_dur.max(wall_dur).min(DUMMY_DURATION_SEC)
+                    } else {
+                        pkt_dur.min(DUMMY_DURATION_SEC)
+                    };
+                    (elapsed, Some((DUMMY_DURATION_SEC - elapsed).max(0.0)))
+                }
+            }
+        } else {
+            let d = match (self.first_dmg_ts, self.last_dmg_ts) {
+                (Some(a), Some(b)) if b > a => b - a,
+                (Some(_), Some(_)) => 1.0,
+                _ => 0.0,
+            };
+            (d, None)
         };
         let denom = duration.max(1.0);
         let (sources, tier, aura) = self.current_concerto_info();
@@ -1728,6 +1812,8 @@ impl CombatEngine {
                     other => format!("木桩 #{other}"),
                 }),
             },
+            dummy_frozen: self.dummy_frozen,
+            dummy_remaining_sec,
         }
     }
 
@@ -2158,6 +2244,55 @@ mod tests {
         eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_75);
         eng.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179);
         assert!((eng.snapshot().total_damage - 2000.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_guild_dummy_3min_auto_freeze() {
+        use crate::pb::test_util::build_damage_delta;
+
+        let mut eng = CombatEngine::new();
+        eng.set_dummy_mode(DummyMode::EliteEnemy);
+        assert_eq!(eng.snapshot().dummy_remaining_sec, Some(DUMMY_DURATION_SEC));
+        assert!(!eng.snapshot().dummy_frozen);
+
+        let f_10k = build_damage_delta(4_915_264, 0, 10_000, 6_217_073_280, 2401);
+        let f_20k = build_damage_delta(4_915_264, 0, 20_000, 6_217_073_280, 2401);
+        let f_6k = build_damage_delta(4_915_264, 0, 6_000, 6_217_073_280, 2401);
+        let f_huge = build_damage_delta(4_915_264, 0, 99_999, 6_217_073_280, 2401);
+        let f_heal = build_damage_delta(6_217_073_280, 2, 88_888, 6_217_073_280, 2206460);
+
+        // 首跳起表 t=100.0
+        eng.on_frame(100.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_10k);
+        // 100s 未冻结
+        eng.on_frame(200.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_20k);
+        let s_mid = eng.snapshot();
+        assert!(!s_mid.dummy_frozen);
+        assert!((s_mid.combat_time_sec - 100.0).abs() < 1e-6);
+        assert!((s_mid.dummy_remaining_sec.unwrap() - 80.0).abs() < 1e-6);
+        assert!((s_mid.total_damage - 30_000.0).abs() < 1e-6);
+
+        // 179.5s 仍计入
+        eng.on_frame(279.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_6k);
+        // 180.0s 触发自动冻结，该跳丢弃
+        eng.on_frame(280.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_huge);
+        // 185.0s 冻结后伤害与治疗均被丢弃
+        eng.on_frame(285.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_huge);
+        eng.on_frame(285.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_heal);
+
+        let s_end = eng.snapshot();
+        assert!(s_end.dummy_frozen);
+        assert_eq!(s_end.dummy_remaining_sec, Some(0.0));
+        assert!((s_end.combat_time_sec - 180.0).abs() < 1e-6);
+        assert!((s_end.total_damage - 36_000.0).abs() < 1e-6);
+        assert!((s_end.total_heal - 0.0).abs() < 1e-6);
+        assert!((s_end.players[0].dps - 200.0).abs() < 1e-6);
+
+        // reset 后保留打桩模式并解除冻结，可以立刻打下一把
+        eng.reset();
+        let s_rst = eng.snapshot();
+        assert!(!s_rst.dummy_frozen);
+        assert_eq!(s_rst.dummy_mode, "enemy_75");
+        assert_eq!(s_rst.dummy_remaining_sec, Some(DUMMY_DURATION_SEC));
     }
 
     #[test]

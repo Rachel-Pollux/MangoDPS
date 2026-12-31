@@ -96,6 +96,8 @@ interface CombatSnapshot {
   timeline: TimelinePoint[];
   dummy_mode?: string;
   locked_dummy_name?: string | null;
+  dummy_frozen?: boolean;
+  dummy_remaining_sec?: number | null;
 }
 
 interface ReplayFileItem {
@@ -173,9 +175,9 @@ const VIEW_OPTIONS: Array<{ value: TabMode; label: string }> = [
 
 const DUMMY_OPTIONS: Array<{ value: string; label: string; desc: string }> = [
   { value: "off", label: "关闭打桩模式", desc: "正常统计全部目标" },
-  { value: "auto", label: "智能单桩", desc: "自动锁定首个精英木桩 (#75/#179)" },
-  { value: "enemy_75", label: "精英敌方木桩", desc: "仅计中桩 #75" },
-  { value: "guard_179", label: "精英守护木桩", desc: "仅计 T 桩 #179" },
+  { value: "auto", label: "智能单桩", desc: "自动锁 #75/#179 · 限时3分钟冻结" },
+  { value: "enemy_75", label: "精英敌方木桩", desc: "仅计中桩 #75 · 限时3分钟冻结" },
+  { value: "guard_179", label: "精英守护木桩", desc: "仅计 T 桩 #179 · 限时3分钟冻结" },
 ];
 
 const currentTabLabel = computed(
@@ -183,6 +185,14 @@ const currentTabLabel = computed(
 );
 
 const currentDummyMode = computed(() => snapshot.value.dummy_mode ?? "off");
+const dummyFrozen = computed(() => Boolean(snapshot.value.dummy_frozen));
+const dummyRemainText = computed(() => {
+  const sec = snapshot.value.dummy_remaining_sec ?? 180;
+  const s = Math.max(0, Math.ceil(sec));
+  const m = Math.floor(s / 60);
+  const r = s % 60;
+  return `${String(m).padStart(2, "0")}:${String(r).padStart(2, "0")}`;
+});
 
 function closeMenus() {
   viewMenuOpen.value = false;
@@ -291,6 +301,8 @@ const liveSnapshot = ref<CombatSnapshot>({
   timeline: [],
   dummy_mode: "off",
   locked_dummy_name: null,
+  dummy_frozen: false,
+  dummy_remaining_sec: null,
 });
 
 const snapshot = ref<CombatSnapshot>({ ...liveSnapshot.value });
@@ -895,11 +907,11 @@ onUnmounted(() => {
         <div class="header-dropdown" @mousedown.stop>
           <button
             class="menu-trigger-btn dummy-btn"
-            :class="{ open: dummyMenuOpen, active: currentDummyMode !== 'off' }"
-            title="协会打桩（仅记录单个精英木桩伤害）"
+            :class="{ open: dummyMenuOpen, active: currentDummyMode !== 'off', frozen: dummyFrozen }"
+            title="协会打桩（仅记录单个精英木桩伤害，首跳计时 3 分钟自动冻结）"
             @click.stop="toggleDummyMenu"
           >
-            <span>{{ currentDummyMode !== "off" ? "打桩中" : "打桩" }}</span>
+            <span>{{ dummyFrozen ? "已冻结" : currentDummyMode !== "off" ? "打桩中" : "打桩" }}</span>
             <span class="menu-caret">▾</span>
           </button>
           <div v-if="dummyMenuOpen" class="header-menu-pop dummy-pop">
@@ -952,17 +964,26 @@ onUnmounted(() => {
       <button class="mini-btn active" @click="exitHistoryView">返回实时</button>
     </div>
 
-    <div v-if="currentDummyMode !== 'off'" class="dummy-banner">
+    <div
+      v-if="currentDummyMode !== 'off'"
+      class="dummy-banner"
+      :class="{ frozen: dummyFrozen }"
+    >
       <span>
-        🎯 协会打桩 ·
-        <template v-if="snapshot.locked_dummy_name">
-          仅计「{{ snapshot.locked_dummy_name }}」
+        <template v-if="dummyFrozen">
+          🔒 3分钟已冻结 · {{ snapshot.locked_dummy_name || "协会木桩" }}
         </template>
         <template v-else>
-          等待命中精英木桩（#75 / #179）
+          🎯 打桩 · {{ snapshot.locked_dummy_name || "等待精英木桩" }} ·
+          剩余 <strong class="dummy-remain">{{ dummyRemainText }}</strong>
         </template>
       </span>
-      <button class="mini-btn dummy-exit-btn" @click="selectDummyMode('off')">退出</button>
+      <div class="dummy-banner-actions">
+        <button v-if="dummyFrozen" class="mini-btn dummy-retry-btn" @click="resetCombat">
+          重打
+        </button>
+        <button class="mini-btn dummy-exit-btn" @click="selectDummyMode('off')">退出</button>
+      </div>
     </div>
 
     <div class="content">

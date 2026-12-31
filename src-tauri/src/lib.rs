@@ -289,6 +289,7 @@ fn start_capture_inner(
                             if is_scene {
                                 n_game += 1;
                                 if reset_gap > 0
+                                    && !eng.is_dummy_frozen()
                                     && eng.event_count > 0
                                     && CombatEngine::peek_has_damage(fr.method_id, &fr.body)
                                 {
@@ -307,7 +308,21 @@ fn start_capture_inner(
                                 }
                             }
                             if is_scene || is_info || is_route {
+                                let was_frozen = eng.is_dummy_frozen();
                                 eng.on_frame(fr.ts, fr.service_uuid, fr.method_id, &fr.body);
+                                if !was_frozen && eng.is_dummy_frozen() {
+                                    let frozen_snap = eng.snapshot();
+                                    let label = format!(
+                                        "3分钟打桩 · {}",
+                                        frozen_snap
+                                            .locked_dummy_name
+                                            .as_deref()
+                                            .unwrap_or("协会木桩")
+                                    );
+                                    to_archive = Some((frozen_snap.clone(), label));
+                                    let _ = app_c.emit("dps_update", frozen_snap);
+                                    last_dps_emit = Instant::now();
+                                }
                             }
                         }
                         if n_game > 0 {
@@ -550,7 +565,7 @@ fn set_dummy_mode(
             archive_snapshot(&state, prev, label);
         }
     }
-    let _ = app.emit("combat_snapshot", &next_snap);
+    let _ = app.emit("dps_update", &next_snap);
     Ok(next_snap)
 }
 
@@ -761,6 +776,44 @@ pub fn run() {
                             st.p2p_enabled.clone(),
                             st.p2p_stop.clone(),
                         );
+                        // 4) 启动协会 3 分钟打桩倒计时守护线程（停手无新包也准时冻结并自动归档）
+                        let tick_app = app.handle().clone();
+                        let tick_engine = st.engine.clone();
+                        let tick_stop = st.p2p_stop.clone();
+                        let tick_history = st.history.clone();
+                        let tick_next_id = st.next_history_id.clone();
+                        thread::spawn(move || {
+                            while !tick_stop.load(Ordering::Relaxed) {
+                                thread::sleep(Duration::from_millis(250));
+                                if tick_stop.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                let mut emit_snap: Option<CombatSnapshot> = None;
+                                let mut freeze_archive: Option<(CombatSnapshot, String)> = None;
+                                if let Ok(mut eng) = tick_engine.lock() {
+                                    if eng.has_dummy_started() && !eng.is_dummy_frozen() {
+                                        let just_frozen = eng.tick_dummy_wall_clock();
+                                        let snap = eng.snapshot();
+                                        if just_frozen {
+                                            let label = format!(
+                                                "3分钟打桩 · {}",
+                                                snap.locked_dummy_name
+                                                    .as_deref()
+                                                    .unwrap_or("协会木桩")
+                                            );
+                                            freeze_archive = Some((snap.clone(), label));
+                                        }
+                                        emit_snap = Some(snap);
+                                    }
+                                }
+                                if let Some((snap, label)) = freeze_archive {
+                                    archive_snapshot_arc(&tick_history, &tick_next_id, snap, label);
+                                }
+                                if let Some(snap) = emit_snap {
+                                    let _ = tick_app.emit("dps_update", snap);
+                                }
+                            }
+                        });
                     }
                     Err(err) => {
                         let msg = format!(
