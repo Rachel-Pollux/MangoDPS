@@ -378,8 +378,8 @@ function rowBarValue(p: PlayerRow): number {
 }
 
 function rowBarColor(p: PlayerRow): string {
-  if (tab.value === "heal") return "#16a34a";
-  return p.job_color || (p.is_self ? "#f59e0b" : "#10b981");
+  if (tab.value === "heal") return "#22c55e";
+  return p.job_color || "#64748b";
 }
 
 function startDrag(e: MouseEvent) {
@@ -860,13 +860,18 @@ onUnmounted(() => {
             class="bar"
             :style="{
               width: '100%',
-              background: rowBarColor(p),
               transform: `scaleX(${Math.min(1, rowBarValue(p) / topValue)})`,
             }"
-          />
+          >
+            <div class="bar-fill" :style="{ background: rowBarColor(p) }" />
+            <div class="bar-accent" :style="{ background: rowBarColor(p) }" />
+          </div>
           <div class="row-inner">
             <div class="row-left">
-              <span class="rank" :class="{ top: idx < 3 }">{{ String(idx + 1).padStart(2, "0") }}</span>
+              <span
+                class="rank"
+                :class="idx < 3 ? `rank-${idx + 1}` : ''"
+              >{{ String(idx + 1).padStart(2, "0") }}</span>
               <span class="job-pill" :style="{ background: p.job_color || '#64748b' }">
                 {{ p.job }}
               </span>
