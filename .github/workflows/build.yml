@@ -16,7 +16,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: windows-latest
+    runs-on: windows-2022
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -24,11 +24,13 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: '20.18.0'
           cache: npm
 
       - name: Setup Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: '1.100.1'
 
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
@@ -42,10 +44,10 @@ jobs:
         run: npm run build
 
       - name: Run Rust unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --lib
+        run: cargo test --manifest-path src-tauri/Cargo.toml --lib --locked
 
       - name: Build Windows release executable
-        run: cargo build --release --features custom-protocol --manifest-path src-tauri/Cargo.toml
+        run: cargo build --release --features custom-protocol --locked --manifest-path src-tauri/Cargo.toml
 
       - name: Stage unsigned artifact and SHA-256 checksum
         shell: pwsh

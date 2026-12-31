@@ -1,11 +1,12 @@
 //! Windows 安全透明桌面悬浮窗控制器（纯 Win32 FFI，零新增依赖）：
 //! - 无焦点智能置顶（不注入游戏进程、不 Hook DirectX；游戏设为无边框窗口/窗口化即可叠加）
 //! - 切到非游戏窗口（浏览器/桌面/聊天软件）时自动取消置顶，允许正常遮挡与最小化
-//! - 独立 Win32 全局热键线程注册 F8（备用 Alt+F8）+ 主线程同步切换 WS_EX_TRANSPARENT，彻底修复穿透后无法退出
+//! - 独立 Win32 全局热键线程仅注册 Alt+F8（绝不抢占游戏裸 F8 快捷栏）+ 主线程同步切换 WS_EX_TRANSPARENT
+//! - 提供 `OverlayControllerHandle::shutdown()` 优雅反注册热键并退出全部后台线程
 
 use serde::Serialize;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
@@ -23,10 +24,11 @@ const WS_EX_LAYERED: isize = 0x0008_0000;
 const WS_EX_TRANSPARENT: isize = 0x0000_0020;
 
 const WM_HOTKEY: u32 = 0x0312;
+const WM_QUIT: u32 = 0x0012;
 const MOD_ALT: u32 = 0x0001;
 const MOD_NOREPEAT: u32 = 0x4000;
+const VK_MENU: i32 = 0x12;
 const VK_F8: u32 = 0x77;
-const HOTKEY_ID_F8: i32 = 1;
 const HOTKEY_ID_ALT_F8: i32 = 2;
 
 const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
@@ -75,10 +77,12 @@ extern "system" {
         w_msg_filter_min: u32,
         w_msg_filter_max: u32,
     ) -> i32;
+    fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
 }
 
 #[link(name = "kernel32")]
 extern "system" {
+    fn GetCurrentThreadId() -> u32;
     fn OpenProcess(dw_desired_access: u32, b_inherit_handle: i32, dw_process_id: u32) -> *mut c_void;
     fn QueryFullProcessImageNameW(
         h_process: *mut c_void,
@@ -273,25 +277,50 @@ pub fn apply_click_through(
     payload
 }
 
+/// 覆盖层控制器退出句柄（退出应用时反注册热键并停止轮询线程）。
+pub struct OverlayControllerHandle {
+    stop: Arc<AtomicBool>,
+    hotkey_tid: Arc<AtomicU32>,
+}
+
+impl OverlayControllerHandle {
+    pub fn shutdown(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let tid = self.hotkey_tid.load(Ordering::SeqCst);
+        if tid != 0 {
+            unsafe {
+                let _ = PostThreadMessageW(tid, WM_QUIT, 0, 0);
+            }
+        }
+    }
+}
+
 pub fn spawn_overlay_controller(
     app: AppHandle,
     window: WebviewWindow,
     click_through: Arc<AtomicBool>,
     pinned: Arc<AtomicBool>,
     game_focused: Arc<AtomicBool>,
-) {
+) -> Option<OverlayControllerHandle> {
     let my_hwnd_val = match window.hwnd() {
         Ok(h) => h.0 as isize,
-        Err(_) => return,
+        Err(_) => return None,
     };
 
-    // 线程 1：独立全局热键监听（F8 与备用 Alt+F8），彻底避免低频轮询漏键
+    let stop = Arc::new(AtomicBool::new(false));
+    let hotkey_tid = Arc::new(AtomicU32::new(0));
+
+    // 线程 1：独立全局热键监听（仅注册 Alt+F8，不抢占游戏裸 F8 快捷栏）
     let app_hk = app.clone();
     let ct_hk = click_through.clone();
     let gf_hk = game_focused.clone();
     let pin_hk = pinned.clone();
+    let stop_hk = stop.clone();
+    let tid_hk = hotkey_tid.clone();
     thread::spawn(move || unsafe {
-        let ok_f8 = RegisterHotKey(std::ptr::null_mut(), HOTKEY_ID_F8, MOD_NOREPEAT, VK_F8) != 0;
+        let tid = GetCurrentThreadId();
+        tid_hk.store(tid, Ordering::SeqCst);
+
         let ok_alt_f8 = RegisterHotKey(
             std::ptr::null_mut(),
             HOTKEY_ID_ALT_F8,
@@ -299,31 +328,25 @@ pub fn spawn_overlay_controller(
             VK_F8,
         ) != 0;
 
-        if ok_f8 || ok_alt_f8 {
+        if ok_alt_f8 {
             let mut msg: Msg = std::mem::zeroed();
-            while GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0 {
-                if msg.message == WM_HOTKEY
-                    && (msg.w_param == HOTKEY_ID_F8 as usize
-                        || msg.w_param == HOTKEY_ID_ALT_F8 as usize)
-                {
+            while !stop_hk.load(Ordering::Relaxed)
+                && GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) > 0
+            {
+                if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID_ALT_F8 as usize {
                     let next = !ct_hk.load(Ordering::SeqCst);
                     apply_click_through(&app_hk, &ct_hk, &gf_hk, &pin_hk, next);
                 }
             }
-            if ok_f8 {
-                let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_F8);
-            }
-            if ok_alt_f8 {
-                let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_ALT_F8);
-            }
+            let _ = UnregisterHotKey(std::ptr::null_mut(), HOTKEY_ID_ALT_F8);
         } else {
-            // 若两个全局热键都被其他软件占用，降级为 25ms 高频轮询并检测 0x8001 按下沿
+            // 若 Alt+F8 也被其他软件占用，降级为仅检测高位 0x8000 的组合键上升沿（彻底弃用不可靠的 0x0001）
             let mut last_down = false;
-            loop {
-                let raw = GetAsyncKeyState(VK_F8 as i32) as u16;
-                let down = (raw & 0x8000) != 0;
-                let edge_bit = (raw & 0x0001) != 0;
-                if (down && !last_down) || (!down && !last_down && edge_bit) {
+            while !stop_hk.load(Ordering::Relaxed) {
+                let alt_down = (GetAsyncKeyState(VK_MENU) as u16 & 0x8000) != 0;
+                let f8_down = (GetAsyncKeyState(VK_F8 as i32) as u16 & 0x8000) != 0;
+                let down = alt_down && f8_down;
+                if down && !last_down {
                     let next = !ct_hk.load(Ordering::SeqCst);
                     apply_click_through(&app_hk, &ct_hk, &gf_hk, &pin_hk, next);
                 }
@@ -334,12 +357,13 @@ pub fn spawn_overlay_controller(
     });
 
     // 线程 2：智能跟随游戏前景置顶（无焦点，不抢操作；切出游戏自动取消置顶允许遮挡）
+    let stop_top = stop.clone();
     thread::spawn(move || {
         let my_hwnd = my_hwnd_val as *mut c_void;
         let mut last_topmost: Option<bool> = None;
         let mut last_game_focused = false;
 
-        loop {
+        while !stop_top.load(Ordering::Relaxed) {
             let fg = unsafe { GetForegroundWindow() };
             let is_game = is_game_window(fg);
             let is_self = fg == my_hwnd;
@@ -369,4 +393,6 @@ pub fn spawn_overlay_controller(
             thread::sleep(Duration::from_millis(150));
         }
     });
+
+    Some(OverlayControllerHandle { stop, hotkey_tid })
 }

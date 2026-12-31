@@ -4,7 +4,8 @@
 //! - 基于 `iroh 1.7 + iroh-gossip 0.103 + presets::N0`（DNS/Pkarr + 公共 Relay 自动兜底）；
 //! - 同场所有客户端都能从抓包中拿到相同的 `(scene_guid, player_uid)`，离线派生确定性 `EndpointId`；
 //! - 绝不传输任何角色属性面板，仅传输队友本机算完的脱敏 rD 增量；
-//! - 接收端强制校验 `derive_node_id(room_key, sender_uuid >> 16) == msg.delivered_from`，防止伪造他人 UID。
+//! - `derive_node_id(room_key, sender_uuid >> 16) == msg.delivered_from` 仅用于防止**场外未知 `scene_guid` 的陌生人**以及正常客户端间串包；
+//!   因同副本内确定性私钥可由 `scene_guid` 推算，防同副本恶意篡改数据依赖 `rdps.rs` 的本地抓包存在性核验与 `0.38 × local_dmg` 物理上界裁剪。
 
 use crate::rdps::CombatEngine;
 use bytes::Bytes;
@@ -35,6 +36,8 @@ pub struct RdDeltaItem {
 pub struct P2pMessage {
     pub version: u8,
     pub kind: String, // "hello" | "rd_delta"
+    #[serde(default)]
+    pub session_nonce: u64,
     pub seq: u64,
     pub sender_uuid: u64,
     pub server_ms: u64,
@@ -120,6 +123,7 @@ struct ActiveRoom {
     known_peer_ids: HashSet<EndpointId>,
     connected_peers: Arc<Mutex<HashSet<EndpointId>>>,
     recv_task: tokio::task::JoinHandle<()>,
+    session_nonce: u64,
     out_seq: u64,
     last_hello: Instant,
 }
@@ -247,7 +251,7 @@ async fn connect_room(
                     if parsed.version != 1 {
                         continue;
                     }
-                    // 防伪校验：发送者的 game player_uid 派生出的 EndpointId 必须与 QUIC 认证来源一致
+                    // 防串包校验：限制场外未知 scene_guid 节点及正常端间误报（防同场作弊见 rdps.rs 物理上界裁剪）
                     let expected_id = derive_node_id(&room_key, parsed.sender_uuid >> 16);
                     if expected_id != msg.delivered_from {
                         continue;
@@ -273,6 +277,12 @@ async fn connect_room(
         }
     });
 
+    // P1-02: 每次建立新房间会话生成非零唯一 session_nonce，防止对方重连后 seq 归 1 被接收端误丢弃
+    let session_nonce = now_epoch_ms()
+        .wrapping_mul(6364136223846793005)
+        .wrapping_add(self_uid)
+        | 1;
+
     Ok(ActiveRoom {
         room_key,
         room_mode,
@@ -282,6 +292,7 @@ async fn connect_room(
         known_peer_ids,
         connected_peers,
         recv_task,
+        session_nonce,
         out_seq: 0,
         last_hello: Instant::now() - HELLO_INTERVAL,
     })
@@ -469,6 +480,11 @@ pub fn spawn_p2p_worker(
                         .map(|g| g.len())
                         .unwrap_or(0);
 
+                    // P3-08: 定期清理超过 30s 无心跳的离线队友绿点（保留其已累加 rD 统计）
+                    if let Ok(mut eng) = engine.lock() {
+                        eng.prune_stale_synced_peers(now_epoch_ms());
+                    }
+
                     // 只有至少连上 1 位队友节点时才 drain 并广播 rD 增量，
                     // 避免对方晚 1~2s 上线时把开局增量广播进空气导致永久丢失。
                     if conn_n > 0 {
@@ -481,6 +497,7 @@ pub fn spawn_p2p_worker(
                             let msg = P2pMessage {
                                 version: 1,
                                 kind: "rd_delta".to_string(),
+                                session_nonce: room.session_nonce,
                                 seq: room.out_seq,
                                 sender_uuid,
                                 server_ms,
@@ -495,6 +512,7 @@ pub fn spawn_p2p_worker(
                             let hello = P2pMessage {
                                 version: 1,
                                 kind: "hello".to_string(),
+                                session_nonce: room.session_nonce,
                                 seq: 0,
                                 sender_uuid: ctx.self_uuid,
                                 server_ms: 0,
@@ -554,6 +572,7 @@ mod tests {
         let msg = P2pMessage {
             version: 1,
             kind: "rd_delta".to_string(),
+            session_nonce: 42,
             seq: 7,
             sender_uuid: (94865u64 << 16) | 0x0280,
             server_ms: 1798052981980,
@@ -572,44 +591,14 @@ mod tests {
     #[test]
     #[ignore]
     fn test_p2p_two_nodes_rd_sync() {
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
-        fn build_dmg(target: u64, dmg: u64, attacker: u64, skill_id: u64) -> Vec<u8> {
-            let mut d = Vec::new();
-            push_varint(&mut d, 4, 0);
-            push_varint(&mut d, 6, dmg);
-            push_varint(&mut d, 11, attacker);
-            push_varint(&mut d, 12, skill_id);
-            let mut f7 = Vec::new();
-            push_bytes(&mut f7, 2, &d);
-            let mut entity = Vec::new();
-            push_varint(&mut entity, 1, target);
-            push_bytes(&mut entity, 7, &f7);
-            let mut top = Vec::new();
-            push_bytes(&mut top, 1, &entity);
-            top
-        }
+        use crate::pb::test_util::{build_damage_delta, push_bytes_field, push_varint_field};
 
         let guid = format!("test-sync-{}-aabb-ccdd", now_epoch_ms());
         let mut f1_04 = Vec::new();
-        push_varint(&mut f1_04, 1, 12000);
-        push_bytes(&mut f1_04, 2, guid.as_bytes());
+        push_varint_field(&mut f1_04, 1, 12000);
+        push_bytes_field(&mut f1_04, 2, guid.as_bytes());
         let mut scene_pkt = Vec::new();
-        push_bytes(&mut scene_pkt, 1, &f1_04);
+        push_bytes_field(&mut scene_pkt, 1, &f1_04);
 
         let dps_uid: u64 = (94865u64 << 16) | 0x0280;
         let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
@@ -634,7 +623,7 @@ mod tests {
                     duration_ms: None,
                 },
             );
-            let dmg_pkt = build_dmg(boss_uid, 10000, dps_uid, 2413);
+            let dmg_pkt = build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413);
             a.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &dmg_pkt);
         }
         {
@@ -643,7 +632,7 @@ mod tests {
             b.self_uuid_confirmed = true;
             b.on_frame(1.0, Some(SERVICE_SCENE), Some(0x04), &scene_pkt);
             b.seen_scene_players.insert(dps_uid);
-            let dmg_pkt = build_dmg(boss_uid, 10000, dps_uid, 2413);
+            let dmg_pkt = build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413);
             b.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &dmg_pkt);
         }
 

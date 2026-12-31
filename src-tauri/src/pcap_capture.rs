@@ -275,6 +275,11 @@ pub fn parse_ipv4_tcp(raw: &[u8], dlt: i32, ts: f64) -> Option<TcpSegment> {
     if raw[off + 9] != 6 {
         return None;
     }
+    // P3-04: 过滤 IPv4 分片包（MF=0x2000 或 fragment offset!=0），防止非首片载荷被误当 TCP 头解析
+    let flags_frag = u16::from_be_bytes([raw[off + 6], raw[off + 7]]);
+    if (flags_frag & 0x3FFF) != 0 {
+        return None;
+    }
     let total_len = u16::from_be_bytes([raw[off + 2], raw[off + 3]]) as usize;
     let ip_end = if total_len >= ihl {
         (off + total_len).min(raw.len())
@@ -310,6 +315,12 @@ pub fn parse_ipv4_tcp(raw: &[u8], dlt: i32, ts: f64) -> Option<TcpSegment> {
     })
 }
 
+#[repr(C)]
+struct BpfProgram {
+    bf_len: c_uint,
+    bf_insns: *mut c_void,
+}
+
 pub fn run_capture_loop<F>(
     dev_name: &str,
     stop_flag: &std::sync::atomic::AtomicBool,
@@ -336,6 +347,8 @@ where
         > = lib
             .get(b"pcap_next_ex")
             .map_err(|e| format!("缺少 pcap_next_ex: {e}"))?;
+        let geterr_fn: Option<Symbol<unsafe extern "C" fn(*mut c_void) -> *const c_char>> =
+            lib.get(b"pcap_geterr").ok();
 
         let cname = CString::new(dev_name).map_err(|e| e.to_string())?;
         let mut errbuf = [0 as c_char; PCAP_ERRBUF_SIZE];
@@ -347,7 +360,29 @@ where
         if let Ok(setbuff) = lib.get::<unsafe extern "C" fn(*mut c_void, c_int) -> c_int>(b"pcap_setbuff") {
             let _ = setbuff(handle, 16 * 1024 * 1024);
         }
+
+        // P1-05: 内核态 BPF 过滤常见非游戏流量（HTTP/HTTPS），降低用户态吞吐压力
+        if let (Ok(compile_fn), Ok(setfilter_fn), Ok(freecode_fn)) = (
+            lib.get::<unsafe extern "C" fn(*mut c_void, *mut BpfProgram, *const c_char, c_int, c_uint) -> c_int>(
+                b"pcap_compile",
+            ),
+            lib.get::<unsafe extern "C" fn(*mut c_void, *mut BpfProgram) -> c_int>(b"pcap_setfilter"),
+            lib.get::<unsafe extern "C" fn(*mut BpfProgram)>(b"pcap_freecode"),
+        ) {
+            if let Ok(filter_expr) = CString::new("tcp and not port 443 and not port 80") {
+                let mut prog = BpfProgram {
+                    bf_len: 0,
+                    bf_insns: ptr::null_mut(),
+                };
+                if compile_fn(handle, &mut prog, filter_expr.as_ptr(), 1, 0xFFFF_FFFF) == 0 {
+                    let _ = setfilter_fn(handle, &mut prog);
+                    freecode_fn(&mut prog);
+                }
+            }
+        }
+
         let dlt = datalink_fn(handle);
+        let mut loop_err: Option<String> = None;
 
         while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
             let mut hdr: *mut PcapPkthdr = ptr::null_mut();
@@ -360,11 +395,61 @@ where
                 if let Some(seg) = parse_ipv4_tcp(slice, dlt, ts) {
                     on_segment(seg);
                 }
-            } else if rc < 0 {
+            } else if rc == -1 {
+                // P1-01: pcap_next_ex 返回 PCAP_ERROR(-1) 时通过 pcap_geterr 上报真实错误，绝不静默停止
+                let err_msg = match geterr_fn.as_ref() {
+                    Some(f) => {
+                        let p = f(handle);
+                        if p.is_null() {
+                            "未知 pcap 读取错误".to_string()
+                        } else {
+                            CStr::from_ptr(p).to_string_lossy().to_string()
+                        }
+                    }
+                    None => "pcap_next_ex 返回错误 (-1)".to_string(),
+                };
+                loop_err = Some(format!("抓包读取失败: {err_msg}"));
+                break;
+            } else if rc == -2 {
                 break;
             }
         }
         close_fn(handle);
+        if let Some(err) = loop_err {
+            return Err(err);
+        }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_ipv4_tcp_rejects_fragments() {
+        let mut pkt = vec![0u8; 14 + 20 + 20 + 8];
+        pkt[12] = 0x08;
+        pkt[13] = 0x00;
+        let ip = 14;
+        pkt[ip] = 0x45;
+        let total_len = (20 + 20 + 8) as u16;
+        pkt[ip + 2..ip + 4].copy_from_slice(&total_len.to_be_bytes());
+        pkt[ip + 6] = 0x20;
+        pkt[ip + 7] = 0x00;
+        pkt[ip + 9] = 6;
+        let tcp = ip + 20;
+        pkt[tcp..tcp + 2].copy_from_slice(&20000u16.to_be_bytes());
+        pkt[tcp + 2..tcp + 4].copy_from_slice(&50000u16.to_be_bytes());
+        pkt[tcp + 12] = 0x50;
+        assert!(parse_ipv4_tcp(&pkt, DLT_EN10MB, 1.0).is_none(), "MF=1 分片应被过滤");
+
+        pkt[ip + 6] = 0x00;
+        pkt[ip + 7] = 0x08;
+        assert!(parse_ipv4_tcp(&pkt, DLT_EN10MB, 1.0).is_none(), "非首片应被过滤");
+
+        pkt[ip + 6] = 0x40;
+        pkt[ip + 7] = 0x00;
+        assert!(parse_ipv4_tcp(&pkt, DLT_EN10MB, 1.0).is_some(), "正常未分片 TCP 包应正常解析");
+    }
 }

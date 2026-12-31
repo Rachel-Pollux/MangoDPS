@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref, watch } from "vue";
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import { getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
+import { availableMonitors, getCurrentWindow, LogicalPosition, LogicalSize } from "@tauri-apps/api/window";
 import mangoIconUrl from "./assets/mango-icon.png";
 import SkillDetailModal, { type SkillRow } from "./components/SkillDetailModal.vue";
 import DpsChart, { type TimelinePoint } from "./components/DpsChart.vue";
@@ -141,6 +142,7 @@ const tab = ref<TabMode>("adps");
 const opacity = ref(0.84);
 const autoResetSec = ref(15);
 const p2pEnabled = ref(true);
+const appVersion = ref("1.1.0");
 const customReplayPath = ref("");
 const showCustomPath = ref(false);
 const showReplaySection = ref(false);
@@ -518,6 +520,25 @@ async function resetCombat() {
   }
 }
 
+async function isPosVisibleOnMonitors(x: number, y: number): Promise<boolean> {
+  try {
+    const monitors = await availableMonitors();
+    if (!monitors.length) return true;
+    const anchorX = x + 60;
+    const anchorY = y + 30;
+    return monitors.some((m) => {
+      const sf = m.scaleFactor || 1;
+      const left = m.position.x / sf;
+      const top = m.position.y / sf;
+      const right = left + m.size.width / sf;
+      const bottom = top + m.size.height / sf;
+      return anchorX >= left && anchorX <= right && anchorY >= top && anchorY <= bottom;
+    });
+  } catch {
+    return true;
+  }
+}
+
 async function restoreUserPrefs() {
   try {
     const savedOp = Number(localStorage.getItem(OPACITY_STORAGE_KEY));
@@ -547,8 +568,10 @@ async function restoreUserPrefs() {
       const p = JSON.parse(rawPos) as { x?: number; y?: number };
       const x = Math.round(p.x ?? 80);
       const y = Math.round(p.y ?? 80);
-      if (x >= -200 && x <= 3840 && y >= -100 && y <= 2160) {
+      if (Number.isFinite(x) && Number.isFinite(y) && (await isPosVisibleOnMonitors(x, y))) {
         await win.setPosition(new LogicalPosition(x, y));
+      } else {
+        await win.setPosition(new LogicalPosition(80, 80));
       }
     }
   } catch {
@@ -597,6 +620,11 @@ watch(selectedIface, () => {
 
 onMounted(async () => {
   await restoreUserPrefs();
+  try {
+    appVersion.value = await getVersion();
+  } catch {
+    // 浏览器预览环境保留默认版本号
+  }
   try {
     await invoke("set_auto_reset_sec", { sec: autoResetSec.value });
     await invoke("set_p2p_enabled", { enabled: p2pEnabled.value });
@@ -659,7 +687,7 @@ onMounted(async () => {
           const pos = await win.outerPosition();
           const x = Math.round(pos.x / factor);
           const y = Math.round(pos.y / factor);
-          if (x >= -200 && x <= 3840 && y >= -100 && y <= 2160) {
+          if (Number.isFinite(x) && Number.isFinite(y) && (await isPosVisibleOnMonitors(x, y))) {
             localStorage.setItem(POS_STORAGE_KEY, JSON.stringify({ x, y }));
           }
         } catch {
@@ -748,7 +776,7 @@ onUnmounted(() => {
         <button
           class="icon-btn"
           :class="{ 'is-active': overlayState.click_through }"
-          title="鼠标穿透（按 F8 或 Alt+F8 一键切换/恢复）"
+          title="鼠标穿透（按 Alt+F8 一键切换/恢复）"
           @click="toggleClickThrough"
         >
           ⌖
@@ -768,7 +796,7 @@ onUnmounted(() => {
     </div>
 
     <div v-if="overlayState.click_through" class="passthrough-banner">
-      已开启鼠标穿透 · 按 <strong>F8</strong> 或 <strong>Alt+F8</strong> 恢复操作
+      已开启鼠标穿透 · 按 <strong>Alt+F8</strong> 恢复操作
     </div>
 
     <div v-if="viewingHistoryLabel" class="history-banner">
@@ -1002,7 +1030,7 @@ onUnmounted(() => {
           </div>
 
           <div class="license-note">
-            芒果DPS v1.1.0 · MIT 开源协议 · 按 F8 / Alt+F8 切换鼠标穿透
+            芒果DPS v{{ appVersion }} · MIT 开源协议 · 按 Alt+F8 切换鼠标穿透
           </div>
         </div>
       </template>

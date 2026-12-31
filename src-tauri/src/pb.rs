@@ -27,14 +27,17 @@ pub struct RawDamageEvent {
     pub elem: Option<u64>,
 }
 
-/// 根据实体 UUID 位掩码判断是否为玩家/人机队友实体（实测：玩家/AI=10，怪物/木桩=1，召唤体=520）。
+/// 根据实体 UUID 位掩码判断是否为玩家/人机队友实体（实测：玩家/AI=10，怪物/木桩=1，召唤体=520，且均 >= 0x1_0000）。
 #[inline]
 pub fn is_player_uuid(uuid: u64) -> bool {
-    ((uuid >> 6) & 0x3FF) == 10
+    uuid >= 0x1_0000 && ((uuid >> 6) & 0x3FF) == 10
 }
 
 #[inline]
 fn is_valid_entity_uuid(uuid: u64) -> bool {
+    if uuid < 0x1_0000 {
+        return false;
+    }
     let t = (uuid >> 6) & 0x3FF;
     t == 10 || t == 1
 }
@@ -98,27 +101,30 @@ pub fn decode_fields(data: &[u8]) -> Option<Vec<(u32, PbValue<'_>)>> {
                 out.push((fno, PbValue::Varint(v)));
             }
             1 => {
-                if pos + 8 > data.len() {
+                let end = pos.checked_add(8)?;
+                if end > data.len() {
                     return None;
                 }
-                out.push((fno, PbValue::Fixed64(&data[pos..pos + 8])));
-                pos += 8;
+                out.push((fno, PbValue::Fixed64(&data[pos..end])));
+                pos = end;
             }
             2 => {
                 let (len, n2) = read_varint(data, pos)?;
-                let len = len as usize;
-                if n2 + len > data.len() {
+                let len = usize::try_from(len).ok()?;
+                let end = n2.checked_add(len)?;
+                if end > data.len() {
                     return None;
                 }
-                out.push((fno, PbValue::Bytes(&data[n2..n2 + len])));
-                pos = n2 + len;
+                out.push((fno, PbValue::Bytes(&data[n2..end])));
+                pos = end;
             }
             5 => {
-                if pos + 4 > data.len() {
+                let end = pos.checked_add(4)?;
+                if end > data.len() {
                     return None;
                 }
-                out.push((fno, PbValue::Fixed32(&data[pos..pos + 4])));
-                pos += 4;
+                out.push((fno, PbValue::Fixed32(&data[pos..end])));
+                pos = end;
             }
             _ => return None,
         }
@@ -174,8 +180,12 @@ fn decode_name_raw(raw: &[u8]) -> Option<String> {
     }
     // 游戏常见格式：[len_varint][utf8_bytes] 或直接 utf8_bytes
     let candidate = if let Some((len, pos)) = read_varint(raw, 0) {
-        if (len as usize) > 0 && pos + (len as usize) == raw.len() {
-            &raw[pos..]
+        if let Some(len_usize) = usize::try_from(len).ok().filter(|&l| l > 0) {
+            if pos.checked_add(len_usize) == Some(raw.len()) {
+                &raw[pos..]
+            } else {
+                raw
+            }
         } else {
             raw
         }
@@ -187,10 +197,6 @@ fn decode_name_raw(raw: &[u8]) -> Option<String> {
         return None;
     }
     if s.chars().any(|c| c.is_control()) {
-        return None;
-    }
-    // 排除看起来像纯符号或编码垃圾的极短串
-    if s.chars().count() < 1 {
         return None;
     }
     Some(s.to_string())
@@ -770,10 +776,8 @@ pub fn extract_near_player_uuids(data: &[u8]) -> Vec<u64> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+pub(crate) mod test_util {
+    pub fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
         while v >= 0x80 {
             out.push(((v as u8) & 0x7F) | 0x80);
             v >>= 7;
@@ -781,15 +785,68 @@ mod tests {
         out.push(v as u8);
     }
 
-    fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
+    pub fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
         encode_varint(((fno as u64) << 3) | 0, out);
         encode_varint(v, out);
     }
 
-    fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
+    pub fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
         encode_varint(((fno as u64) << 3) | 2, out);
         encode_varint(data.len() as u64, out);
         out.extend_from_slice(data);
+    }
+
+    pub fn build_damage_delta(target: u64, dmg_type: u64, dmg: u64, attacker: u64, skill_id: u64) -> Vec<u8> {
+        let mut d = Vec::new();
+        push_varint_field(&mut d, 4, dmg_type);
+        push_varint_field(&mut d, 6, dmg);
+        push_varint_field(&mut d, 11, attacker);
+        push_varint_field(&mut d, 12, skill_id);
+        let mut f7 = Vec::new();
+        push_bytes_field(&mut f7, 2, &d);
+        let mut ent = Vec::new();
+        push_varint_field(&mut ent, 1, target);
+        push_bytes_field(&mut ent, 7, &f7);
+        let mut top = Vec::new();
+        push_bytes_field(&mut top, 1, &ent);
+        top
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_util::{encode_varint, push_bytes_field, push_varint_field};
+    use super::*;
+
+    #[test]
+    fn test_malformed_protobuf_no_panic() {
+        // 1) len = u64::MAX（旧代码在 release 下会 n2 + len 溢出回绕 panic）
+        let mut huge_len = Vec::new();
+        encode_varint((1u64 << 3) | 2, &mut huge_len);
+        encode_varint(u64::MAX, &mut huge_len);
+        huge_len.extend_from_slice(b"abc");
+        assert!(decode_fields(&huge_len).is_none());
+        assert!(extract_attrs(&huge_len).is_empty());
+        assert!(extract_damages(&huge_len).is_empty());
+        assert!(extract_buffs(&huge_len).is_empty());
+        assert!(extract_entity_names(&huge_len).is_empty());
+
+        // 2) len = u64::MAX - 1
+        let mut huge_len2 = Vec::new();
+        encode_varint((1u64 << 3) | 2, &mut huge_len2);
+        encode_varint(u64::MAX - 1, &mut huge_len2);
+        assert!(decode_fields(&huge_len2).is_none());
+
+        // 3) 截断 fixed32 / fixed64 / 超长 varint
+        assert!(decode_fields(&[0x09, 0x01, 0x02]).is_none());
+        assert!(decode_fields(&[0x0D, 0x01]).is_none());
+        assert!(decode_fields(&[0x08, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]).is_none());
+
+        // 4) UUID 下界启发式一致性
+        assert!(!is_player_uuid(640));
+        assert!(!is_valid_entity_uuid(64));
+        assert!(is_player_uuid((94865u64 << 16) | 0x0280));
+        assert!(is_valid_entity_uuid((1008u64 << 16) | 0x0040));
     }
 
     #[test]
@@ -824,6 +881,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local capture files"]
     fn test_extract_scene_context_from_real_capture_if_present() {
         let path = std::path::Path::new(r"D:\xhgm\probe\captures\cap_20261224_032429.jsonl");
         if !path.exists() {

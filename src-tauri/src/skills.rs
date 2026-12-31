@@ -29,8 +29,13 @@ impl SkillMetaTable {
     pub fn global() -> &'static SkillMetaTable {
         static INSTANCE: OnceLock<SkillMetaTable> = OnceLock::new();
         INSTANCE.get_or_init(|| {
-            let raw: HashMap<String, SkillMeta> =
-                serde_json::from_str(SKILLS_JSON).unwrap_or_default();
+            let raw: HashMap<String, SkillMeta> = match serde_json::from_str(SKILLS_JSON) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    eprintln!("[MangoDPS] 静态技能表 skills_table.json 解析失败，已降级为空表: {err}");
+                    HashMap::new()
+                }
+            };
             let mut map = HashMap::with_capacity(raw.len());
             for (k, v) in raw {
                 if let Ok(id) = k.parse::<u64>() {
@@ -77,5 +82,20 @@ impl SkillMetaTable {
 
     pub fn len(&self) -> usize {
         self.map.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_embedded_skills_table_valid() {
+        let raw: HashMap<String, SkillMeta> =
+            serde_json::from_str(SKILLS_JSON).expect("内置 skills_table.json 必须为合法 JSON");
+        assert!(raw.len() > 100, "内置技能表条目异常偏少: {}", raw.len());
+        let named = raw.values().filter(|m| !m.name.is_empty()).count();
+        assert!(named > 100, "内置技能表有效中文技能名数量异常偏少: {named}");
+        assert_eq!(SkillMetaTable::global().len(), raw.len());
     }
 }

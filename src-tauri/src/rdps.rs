@@ -282,6 +282,15 @@ struct SecDamage {
     rdps_given: f64,
 }
 
+#[derive(Debug, Clone)]
+struct PendingRemoteDelta {
+    provider_uuid: u64,
+    target_uuid: u64,
+    rd_gain: f64,
+    confidence: String,
+    received_epoch_ms: u64,
+}
+
 #[derive(Default)]
 struct TargetStats {
     total_damage: f64,
@@ -303,8 +312,9 @@ pub struct CombatEngine {
     fight_start_server_ms: Option<u64>,
     pending_outbound_deltas: HashMap<(u64, u64), f64>, // (provider_uuid, target_uuid) -> rd_gain
     pending_outbound_confidence: String,
-    synced_peers: HashMap<u64, u64>,    // entity_uuid -> last_seen_epoch_ms
-    last_remote_seq: HashMap<u64, u64>, // sender_uuid -> max_seq
+    synced_peers: HashMap<u64, u64>,          // entity_uuid -> last_seen_epoch_ms
+    last_remote_seq: HashMap<u64, (u64, u64)>, // sender_uuid -> (session_nonce, max_seq)
+    pending_remote_deltas: HashMap<u64, Vec<PendingRemoteDelta>>, // sender_uuid -> 先到增量缓释队列
     p2p_runtime_status: P2pSyncSummary,
     last_server_ms: Option<u64>,
     last_server_ts: Option<f64>,
@@ -351,6 +361,7 @@ impl CombatEngine {
             pending_outbound_confidence: "exact".to_string(),
             synced_peers: HashMap::new(),
             last_remote_seq: HashMap::new(),
+            pending_remote_deltas: HashMap::new(),
             p2p_runtime_status: P2pSyncSummary::default(),
             last_server_ms: None,
             last_server_ts: None,
@@ -379,6 +390,7 @@ impl CombatEngine {
         self.fight_start_server_ms = None;
         self.pending_outbound_deltas.clear();
         self.pending_outbound_confidence = "exact".to_string();
+        self.pending_remote_deltas.clear();
         self.cov_last_ts = None;
         self.cov_last_tier = 0.0;
         self.cov_tier1_sec = 0.0;
@@ -805,6 +817,11 @@ impl CombatEngine {
                     }
                 }
 
+                // P1-02: 若非本机玩家此前有先到达的 P2P 增量缓释在队列中，立即按最新 local_dmg 冲抵释放
+                if !is_self_hit && self.pending_remote_deltas.contains_key(&effective_owner) {
+                    self.flush_pending_remote_deltas(effective_owner, crate::p2p::now_epoch_ms());
+                }
+
                 if let Some(first_ts) = self.first_dmg_ts {
                     let sec = (ts - first_ts).max(0.0).floor() as u32;
                     let bucket = self.sec_buckets.entry(sec).or_default();
@@ -1186,7 +1203,105 @@ impl CombatEngine {
         self.p2p_runtime_status.note = note;
     }
 
-    /// 合并来自 P2P 队友的脱敏 rD 增量（含序号去重、场次时间对齐与 0.38×local_dmg 物理上界裁剪）。
+    /// 清理超过 30 秒无心跳的离线队友在线绿点（保留其已累加的 rD 统计）。
+    pub fn prune_stale_synced_peers(&mut self, now_epoch_ms: u64) {
+        self.synced_peers
+            .retain(|_, last_ms| now_epoch_ms.saturating_sub(*last_ms) <= 30_000);
+    }
+
+    /// 按当前已捕获的队友本地伤害冲抵缓释队列里的 P2P 增量（物理上界 `0.38 × local_dmg`）。
+    fn flush_pending_remote_deltas(&mut self, sender_uuid: u64, now_epoch_ms: u64) -> bool {
+        let local_dmg = self
+            .players
+            .get(&sender_uuid)
+            .map(|p| p.total_damage)
+            .unwrap_or(0.0);
+        if local_dmg <= 0.0 {
+            if let Some(q) = self.pending_remote_deltas.get_mut(&sender_uuid) {
+                q.retain(|item| now_epoch_ms.saturating_sub(item.received_epoch_ms) <= 10_000);
+                if q.is_empty() {
+                    self.pending_remote_deltas.remove(&sender_uuid);
+                }
+            }
+            return false;
+        }
+        let Some(mut queue) = self.pending_remote_deltas.remove(&sender_uuid) else {
+            return false;
+        };
+        queue.retain(|item| now_epoch_ms.saturating_sub(item.received_epoch_ms) <= 10_000);
+        if queue.is_empty() {
+            return false;
+        }
+
+        let max_allowed = local_dmg * 0.38;
+        let mut already_recv = self
+            .players
+            .get(&sender_uuid)
+            .map(|p| p.rdps_received)
+            .unwrap_or(0.0);
+        let latest_sec = match (self.first_dmg_ts, self.last_dmg_ts) {
+            (Some(a), Some(b)) if b >= a => Some((b - a).floor() as u32),
+            _ => None,
+        };
+
+        let mut total_applied = 0.0;
+        let mut leftover = Vec::new();
+        for mut item in queue {
+            let room_left = (max_allowed - already_recv).max(0.0);
+            if room_left <= 0.0 {
+                // 超额部分保留到下一跳伤害到达时再评估，或 10s 后自然过期
+                if item.rd_gain > 0.0 {
+                    leftover.push(item);
+                }
+                continue;
+            }
+            let eff = item.rd_gain.min(room_left);
+            already_recv += eff;
+            total_applied += eff;
+
+            let sender = self.players.entry(sender_uuid).or_default();
+            sender.rdps_received += eff;
+            sender.confidence = if item.confidence == "est" {
+                "est".to_string()
+            } else {
+                "synced".to_string()
+            };
+            if item.target_uuid > 0 {
+                *sender.target_rdps_received.entry(item.target_uuid).or_insert(0.0) += eff;
+            }
+
+            let provider = self.players.entry(item.provider_uuid).or_default();
+            provider.rdps_given += eff;
+            if provider.confidence.is_empty() {
+                provider.confidence = "exact".to_string();
+            }
+            if item.target_uuid > 0 {
+                *provider.target_rdps_given.entry(item.target_uuid).or_insert(0.0) += eff;
+            }
+
+            if let Some(sec) = latest_sec {
+                let bucket = self.sec_buckets.entry(sec).or_default();
+                bucket.entry(sender_uuid).or_default().rdps_recv += eff;
+                bucket.entry(item.provider_uuid).or_default().rdps_given += eff;
+            }
+
+            let remain = item.rd_gain - eff;
+            if remain > 1e-6 {
+                item.rd_gain = remain;
+                leftover.push(item);
+            }
+        }
+        if !leftover.is_empty() {
+            if leftover.len() > 64 {
+                let excess = leftover.len() - 64;
+                leftover.drain(..excess);
+            }
+            self.pending_remote_deltas.insert(sender_uuid, leftover);
+        }
+        total_applied > 0.0
+    }
+
+    /// 合并来自 P2P 队友的脱敏 rD 增量（支持重连 session_nonce 复位、先到增量缓释与 0.38×local_dmg 物理上界裁剪）。
     pub fn apply_remote_p2p_message(&mut self, msg: &P2pMessage, now_epoch_ms: u64) -> bool {
         if Some(msg.sender_uuid) == self.self_uuid || !is_player_uuid(msg.sender_uuid) {
             return false;
@@ -1195,8 +1310,11 @@ impl CombatEngine {
         if msg.kind != "rd_delta" || msg.deltas.is_empty() {
             return true;
         }
-        if let Some(&last_seq) = self.last_remote_seq.get(&msg.sender_uuid) {
-            if msg.seq <= last_seq {
+
+        // P1-02: 若对方重连换了新的非零 session_nonce，则允许 seq 重新从 1 开始
+        if let Some(&(last_nonce, last_seq)) = self.last_remote_seq.get(&msg.sender_uuid) {
+            let same_session = msg.session_nonce == 0 || msg.session_nonce == last_nonce;
+            if same_session && msg.seq <= last_seq {
                 return false;
             }
         }
@@ -1207,29 +1325,17 @@ impl CombatEngine {
                 }
             }
         }
-        self.last_remote_seq.insert(msg.sender_uuid, msg.seq);
-
-        let local_dmg = self
-            .players
-            .get(&msg.sender_uuid)
-            .map(|p| p.total_damage)
-            .unwrap_or(0.0);
-        if local_dmg <= 0.0 {
-            return false;
-        }
-        let max_allowed = local_dmg * 0.38;
-        let mut already_recv = self
-            .players
-            .get(&msg.sender_uuid)
-            .map(|p| p.rdps_received)
-            .unwrap_or(0.0);
-
-        let mut total_applied = 0.0;
-        let latest_sec = match (self.first_dmg_ts, self.last_dmg_ts) {
-            (Some(a), Some(b)) if b >= a => Some((b - a).floor() as u32),
-            _ => None,
+        let next_nonce = if msg.session_nonce != 0 {
+            msg.session_nonce
+        } else {
+            self.last_remote_seq
+                .get(&msg.sender_uuid)
+                .map(|&(n, _)| n)
+                .unwrap_or(0)
         };
+        self.last_remote_seq.insert(msg.sender_uuid, (next_nonce, msg.seq));
 
+        let q = self.pending_remote_deltas.entry(msg.sender_uuid).or_default();
         for d in &msg.deltas {
             if !d.rd_gain.is_finite()
                 || d.rd_gain <= 0.0
@@ -1238,42 +1344,20 @@ impl CombatEngine {
             {
                 continue;
             }
-            let room_left = (max_allowed - already_recv).max(0.0);
-            if room_left <= 0.0 {
-                break;
-            }
-            let eff = d.rd_gain.min(room_left);
-            already_recv += eff;
-            total_applied += eff;
-
-            let sender = self.players.entry(msg.sender_uuid).or_default();
-            sender.rdps_received += eff;
-            sender.confidence = if msg.confidence == "est" {
-                "est".to_string()
-            } else {
-                "synced".to_string()
-            };
-            if d.target_uuid > 0 {
-                *sender.target_rdps_received.entry(d.target_uuid).or_insert(0.0) += eff;
-            }
-
-            let provider = self.players.entry(d.provider_uuid).or_default();
-            provider.rdps_given += eff;
-            if provider.confidence.is_empty() {
-                provider.confidence = "exact".to_string();
-            }
-            if d.target_uuid > 0 {
-                *provider.target_rdps_given.entry(d.target_uuid).or_insert(0.0) += eff;
-            }
-
-            if let Some(sec) = latest_sec {
-                let bucket = self.sec_buckets.entry(sec).or_default();
-                bucket.entry(msg.sender_uuid).or_default().rdps_recv += eff;
-                bucket.entry(d.provider_uuid).or_default().rdps_given += eff;
-            }
+            q.push(PendingRemoteDelta {
+                provider_uuid: d.provider_uuid,
+                target_uuid: d.target_uuid,
+                rd_gain: d.rd_gain,
+                confidence: msg.confidence.clone(),
+                received_epoch_ms: now_epoch_ms,
+            });
+        }
+        if q.len() > 64 {
+            let excess = q.len() - 64;
+            q.drain(..excess);
         }
 
-        total_applied > 0.0
+        self.flush_pending_remote_deltas(msg.sender_uuid, now_epoch_ms)
     }
 
     pub fn snapshot(&self) -> CombatSnapshot {
@@ -1853,6 +1937,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local capture files"]
     fn test_replay_concerto_capture() {
         let path = test_capture_path("cap_20261224_015310.jsonl");
         if !path.exists() {
@@ -1889,6 +1974,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local capture files"]
     fn test_replay_physical_capture() {
         let path = test_capture_path("cap_20261224_000717.jsonl");
         if !path.exists() {
@@ -1908,6 +1994,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local capture files"]
     fn test_name_score_and_heal_separation() {
         let boss_path = test_capture_path("cap_20261224_023636.jsonl");
         if boss_path.exists() {
@@ -1942,6 +2029,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires local capture files"]
     fn test_timeline_and_skill_avg_damage() {
         let path = test_capture_path("cap_20261224_015310.jsonl");
         if !path.exists() {
@@ -1969,6 +2057,8 @@ mod tests {
 
     #[test]
     fn test_self_uuid_from_0x2e_not_hijacked_by_bystander() {
+        use crate::pb::test_util::build_damage_delta;
+
         // 1) 从实机 0x2E 帧确认能权威提取 6217073280，且不会被预注入的路人劫持
         let dun_path = test_capture_path("cap_20261224_030937.jsonl");
         if dun_path.exists() {
@@ -1998,38 +2088,6 @@ mod tests {
         }
 
         // 2) 构造「路人先触发治疗(hits == 0) + 无 panel_attack + 吃到单协奏光环」场景
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
-        fn build_damage_delta(target: u64, dmg_type: u64, dmg: u64, attacker: u64, skill_id: u64) -> Vec<u8> {
-            let mut d = Vec::new();
-            push_varint_field(&mut d, 4, dmg_type);
-            push_varint_field(&mut d, 6, dmg);
-            push_varint_field(&mut d, 11, attacker);
-            push_varint_field(&mut d, 12, skill_id);
-            let mut f7 = Vec::new();
-            push_bytes_field(&mut f7, 2, &d);
-            let mut entity = Vec::new();
-            push_varint_field(&mut entity, 1, target);
-            push_bytes_field(&mut entity, 7, &f7);
-            let mut top = Vec::new();
-            push_bytes_field(&mut top, 1, &entity);
-            top
-        }
-
         let me_uid: u64 = (94865u64 << 16) | 0x0280; // 6217073280
         let bard_uid: u64 = (1508423u64 << 16) | 0x0280; // 玩家 UUID
         let dummy_uid: u64 = (1008u64 << 16) | 0x0040; // 非玩家木桩 UUID
@@ -2101,22 +2159,7 @@ mod tests {
 
     #[test]
     fn test_lucky_hit_f8_without_f9_counted() {
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
+        use crate::pb::test_util::{push_bytes_field, push_varint_field};
 
         let me_uid: u64 = (71945u64 << 16) | 0x0280;
         let dummy_uid: u64 = (1008u64 << 16) | 0x0040;
@@ -2230,42 +2273,12 @@ mod tests {
 
     #[test]
     fn test_peek_has_damage_and_last_ts() {
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
-        fn build_pkt(target: u64, dmg_type: u64, dmg: u64, att: u64) -> Vec<u8> {
-            let mut d = Vec::new();
-            push_varint_field(&mut d, 4, dmg_type);
-            push_varint_field(&mut d, 6, dmg);
-            push_varint_field(&mut d, 11, att);
-            push_varint_field(&mut d, 12, 2413);
-            let mut f7 = Vec::new();
-            push_bytes_field(&mut f7, 2, &d);
-            let mut ent = Vec::new();
-            push_varint_field(&mut ent, 1, target);
-            push_bytes_field(&mut ent, 7, &f7);
-            let mut top = Vec::new();
-            push_bytes_field(&mut top, 1, &ent);
-            top
-        }
+        use crate::pb::test_util::build_damage_delta;
 
         let me_uid: u64 = (71945u64 << 16) | 0x0280;
         let dummy_uid: u64 = (1008u64 << 16) | 0x0040;
-        let heal_pkt = build_pkt(me_uid, 2, 5000, me_uid);
-        let dmg_pkt = build_pkt(dummy_uid, 0, 12000, me_uid);
+        let heal_pkt = build_damage_delta(me_uid, 2, 5000, me_uid, 2413);
+        let dmg_pkt = build_damage_delta(dummy_uid, 0, 12000, me_uid, 2413);
 
         assert!(!CombatEngine::peek_has_damage(Some(MID_SYNC_NEAR_DELTA), &heal_pkt));
         assert!(CombatEngine::peek_has_damage(Some(MID_SYNC_NEAR_DELTA), &dmg_pkt));
@@ -2279,37 +2292,7 @@ mod tests {
 
     #[test]
     fn test_p2p_delta_generation_and_remote_merge() {
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
-        fn build_dmg(target: u64, dmg: u64, att: u64) -> Vec<u8> {
-            let mut d = Vec::new();
-            push_varint_field(&mut d, 4, 0);
-            push_varint_field(&mut d, 6, dmg);
-            push_varint_field(&mut d, 11, att);
-            push_varint_field(&mut d, 12, 2413);
-            let mut f7 = Vec::new();
-            push_bytes_field(&mut f7, 2, &d);
-            let mut ent = Vec::new();
-            push_varint_field(&mut ent, 1, target);
-            push_bytes_field(&mut ent, 7, &f7);
-            let mut top = Vec::new();
-            push_bytes_field(&mut top, 1, &ent);
-            top
-        }
+        use crate::pb::test_util::build_damage_delta;
 
         let dps_uid: u64 = (94865u64 << 16) | 0x0280;
         let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
@@ -2330,7 +2313,7 @@ mod tests {
                 duration_ms: None,
             },
         );
-        eng_dps.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
+        eng_dps.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413));
         let (sender_uuid, server_ms, conf, deltas) =
             eng_dps.take_outbound_rd_batch().expect("本机吃队友协奏应产出出站 rD 增量");
         assert_eq!(sender_uuid, dps_uid);
@@ -2343,12 +2326,13 @@ mod tests {
         let mut eng_bard = CombatEngine::new();
         eng_bard.self_uuid = Some(bard_uid);
         eng_bard.self_uuid_confirmed = true;
-        eng_bard.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
-        eng_bard.on_frame(1.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 8000, bystander_uid));
+        eng_bard.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413));
+        eng_bard.on_frame(1.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_damage_delta(boss_uid, 0, 8000, bystander_uid, 2413));
 
         let msg = P2pMessage {
             version: 1,
             kind: "rd_delta".to_string(),
+            session_nonce: 101,
             seq: 1,
             sender_uuid,
             server_ms,
@@ -2371,37 +2355,7 @@ mod tests {
 
     #[test]
     fn test_p2p_security_guards() {
-        fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
-            while v >= 0x80 {
-                out.push(((v as u8) & 0x7F) | 0x80);
-                v >>= 7;
-            }
-            out.push(v as u8);
-        }
-        fn push_varint_field(out: &mut Vec<u8>, fno: u32, v: u64) {
-            encode_varint(((fno as u64) << 3) | 0, out);
-            encode_varint(v, out);
-        }
-        fn push_bytes_field(out: &mut Vec<u8>, fno: u32, data: &[u8]) {
-            encode_varint(((fno as u64) << 3) | 2, out);
-            encode_varint(data.len() as u64, out);
-            out.extend_from_slice(data);
-        }
-        fn build_dmg(target: u64, dmg: u64, att: u64) -> Vec<u8> {
-            let mut d = Vec::new();
-            push_varint_field(&mut d, 4, 0);
-            push_varint_field(&mut d, 6, dmg);
-            push_varint_field(&mut d, 11, att);
-            push_varint_field(&mut d, 12, 2413);
-            let mut f7 = Vec::new();
-            push_bytes_field(&mut f7, 2, &d);
-            let mut ent = Vec::new();
-            push_varint_field(&mut ent, 1, target);
-            push_bytes_field(&mut ent, 7, &f7);
-            let mut top = Vec::new();
-            push_bytes_field(&mut top, 1, &ent);
-            top
-        }
+        use crate::pb::test_util::build_damage_delta;
 
         let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
         let dps_uid: u64 = (94865u64 << 16) | 0x0280;
@@ -2411,12 +2365,13 @@ mod tests {
         eng.self_uuid = Some(bard_uid);
         eng.self_uuid_confirmed = true;
         eng.fight_start_server_ms = Some(1_798_000_010_000);
-        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_dmg(boss_uid, 10000, dps_uid));
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413));
 
         // 1) 过期 server_ms 丢弃
         let stale = P2pMessage {
             version: 1,
             kind: "rd_delta".to_string(),
+            session_nonce: 201,
             seq: 1,
             sender_uuid: dps_uid,
             server_ms: 1_798_000_001_000,
@@ -2429,6 +2384,7 @@ mod tests {
         let huge = P2pMessage {
             version: 1,
             kind: "rd_delta".to_string(),
+            session_nonce: 201,
             seq: 2,
             sender_uuid: dps_uid,
             server_ms: 1_798_000_012_000,
@@ -2440,7 +2396,7 @@ mod tests {
         let bard = snap.players.iter().find(|p| p.uuid == bard_uid.to_string()).unwrap();
         assert!((bard.rdps_gain_given - 3800.0).abs() < 1e-6);
 
-        // 3) 重复 seq 去重拒绝
+        // 3) 同会话重复 seq 去重拒绝
         assert!(!eng.apply_remote_p2p_message(&huge, 1200));
 
         // 4) reset() 保留场景与联机态
@@ -2448,5 +2404,111 @@ mod tests {
         eng.reset();
         assert_eq!(eng.scene_guid.as_deref(), Some("967bd12d-0e88-4762-a352-6c27f5b7d2e5"));
         assert!(eng.synced_peers.contains_key(&dps_uid));
+    }
+
+    #[test]
+    fn test_p2p_reconnect_nonce_and_early_delta_buffer() {
+        use crate::pb::test_util::build_damage_delta;
+
+        let bard_uid: u64 = (1508423u64 << 16) | 0x0280;
+        let dps_uid: u64 = (94865u64 << 16) | 0x0280;
+        let boss_uid: u64 = (20001u64 << 16) | 0x0040;
+        let now = crate::p2p::now_epoch_ms();
+
+        let mut eng = CombatEngine::new();
+        eng.self_uuid = Some(bard_uid);
+        eng.self_uuid_confirmed = true;
+
+        // 1) 先收到 P2P 增量（此时本机尚未抓到 dps_uid 的伤害包），应缓释而非丢弃
+        let early = P2pMessage {
+            version: 1,
+            kind: "rd_delta".to_string(),
+            session_nonce: 111,
+            seq: 5,
+            sender_uuid: dps_uid,
+            server_ms: 0,
+            confidence: "exact".to_string(),
+            deltas: vec![RdDeltaItem { provider_uuid: bard_uid, target_uuid: boss_uid, rd_gain: 600.0 }],
+        };
+        assert!(!eng.apply_remote_p2p_message(&early, now));
+
+        // 2) 稍后本地伤害包到达，缓释增量应自动冲抵生效
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &build_damage_delta(boss_uid, 0, 10000, dps_uid, 2413));
+        let snap1 = eng.snapshot();
+        let bard1 = snap1.players.iter().find(|p| p.uuid == bard_uid.to_string()).unwrap();
+        assert!((bard1.rdps_gain_given - 600.0).abs() < 1e-6, "先到增量必须在伤害到达后被释放");
+
+        // 3) 对方重连并更换 session_nonce 后，seq 重置为 1 仍应被正常接收
+        let reconnected = P2pMessage {
+            version: 1,
+            kind: "rd_delta".to_string(),
+            session_nonce: 222,
+            seq: 1,
+            sender_uuid: dps_uid,
+            server_ms: 0,
+            confidence: "exact".to_string(),
+            deltas: vec![RdDeltaItem { provider_uuid: bard_uid, target_uuid: boss_uid, rd_gain: 400.0 }],
+        };
+        assert!(eng.apply_remote_p2p_message(&reconnected, now + 500));
+        let snap2 = eng.snapshot();
+        let bard2 = snap2.players.iter().find(|p| p.uuid == bard_uid.to_string()).unwrap();
+        assert!((bard2.rdps_gain_given - 1000.0).abs() < 1e-6, "重连新 nonce 的 seq=1 应正常累加");
+    }
+
+    #[test]
+    fn test_full_zproto_to_engine_pipeline() {
+        use crate::pb::test_util::{build_damage_delta, push_bytes_field, push_varint_field};
+        use crate::zproto::ZProtoDecoder;
+
+        fn wrap_notify(svc: u64, mid: u32, body: &[u8]) -> Vec<u8> {
+            let sz = (6 + 16 + body.len()) as u32;
+            let mut out = Vec::with_capacity(sz as usize);
+            out.extend_from_slice(&sz.to_be_bytes());
+            out.extend_from_slice(&2u16.to_be_bytes()); // Notify
+            out.extend_from_slice(&svc.to_be_bytes());
+            out.extend_from_slice(&0u32.to_be_bytes());
+            out.extend_from_slice(&mid.to_be_bytes());
+            out.extend_from_slice(body);
+            out
+        }
+
+        fn wrap_zstd_framedown(inner: &[u8]) -> Vec<u8> {
+            let comp = zstd::stream::encode_all(inner, 1).expect("zstd 压缩应成功");
+            let sz = (6 + 4 + comp.len()) as u32;
+            let mut out = Vec::with_capacity(sz as usize);
+            out.extend_from_slice(&sz.to_be_bytes());
+            out.extend_from_slice(&0x8006u16.to_be_bytes()); // Zstd FrameDown
+            out.extend_from_slice(&(inner.len() as u32).to_be_bytes());
+            out.extend_from_slice(&comp);
+            out
+        }
+
+        let guid = "abcdef01-2345-6789-abcd-ef0123456789";
+        let mut f1_04 = Vec::new();
+        push_varint_field(&mut f1_04, 1, 12000);
+        push_bytes_field(&mut f1_04, 2, guid.as_bytes());
+        let mut body_04 = Vec::new();
+        push_bytes_field(&mut body_04, 1, &f1_04);
+
+        let dps_uid: u64 = (94865u64 << 16) | 0x0280;
+        let boss_uid: u64 = (20001u64 << 16) | 0x0040;
+        let body_dmg = build_damage_delta(boss_uid, 0, 15000, dps_uid, 2413);
+
+        let mut inner = wrap_notify(SERVICE_SCENE, MID_SYNC_SCENE_GUID, &body_04);
+        inner.extend_from_slice(&wrap_notify(SERVICE_SCENE, MID_SYNC_NEAR_DELTA, &body_dmg));
+        let wire = wrap_zstd_framedown(&inner);
+
+        let mut dec = ZProtoDecoder::new();
+        let frames = dec.feed(1.0, "1.1.1.1".to_string(), 20000, "2.2.2.2".to_string(), 50000, 1, &wire);
+        assert_eq!(frames.len(), 2, "ZProto 应解压出 2 帧");
+
+        let mut eng = CombatEngine::new();
+        for fr in frames {
+            eng.on_frame(fr.ts, fr.service_uuid, fr.method_id, &fr.body);
+        }
+        assert_eq!(eng.scene_guid.as_deref(), Some(guid));
+        assert_eq!(eng.scene_id, Some(12000));
+        assert_eq!(eng.event_count, 1);
+        assert!((eng.snapshot().total_damage - 15000.0).abs() < 1e-6);
     }
 }

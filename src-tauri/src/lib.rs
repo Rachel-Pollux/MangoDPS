@@ -6,7 +6,7 @@ pub mod rdps;
 pub mod skills;
 pub mod zproto;
 
-use overlay::{spawn_overlay_controller, OverlayStatePayload};
+use overlay::{spawn_overlay_controller, OverlayControllerHandle, OverlayStatePayload};
 use pcap_capture::{list_candidate_interfaces, pick_interface, run_capture_loop, NetInterface};
 use rdps::{
     AttrItem, CombatEngine, CombatSnapshot, MID_PLAYER_INFO, SERVICE_PLAYER_INFO, SERVICE_SCENE,
@@ -53,6 +53,33 @@ pub struct CaptureStatusPayload {
     pub error: Option<String>,
 }
 
+#[derive(Clone)]
+pub struct CaptureStatusHandles {
+    pub capturing: Arc<AtomicBool>,
+    pub scanning_count: Arc<AtomicUsize>,
+    pub locked_iface_name: Arc<Mutex<Option<String>>>,
+    pub tcp_packets: Arc<AtomicU64>,
+    pub game_frames: Arc<AtomicU64>,
+    pub capture_error: Arc<Mutex<Option<String>>>,
+}
+
+impl CaptureStatusHandles {
+    pub fn snapshot(&self) -> CaptureStatusPayload {
+        CaptureStatusPayload {
+            capturing: self.capturing.load(Ordering::Relaxed),
+            scanning_count: self.scanning_count.load(Ordering::Relaxed),
+            locked_iface: self.locked_iface_name.lock().ok().and_then(|g| g.clone()),
+            tcp_packets: self.tcp_packets.load(Ordering::Relaxed),
+            game_frames: self.game_frames.load(Ordering::Relaxed),
+            error: self.capture_error.lock().ok().and_then(|g| g.clone()),
+        }
+    }
+
+    pub fn emit(&self, app: &AppHandle) {
+        let _ = app.emit("capture_status", self.snapshot());
+    }
+}
+
 pub struct EncounterRecord {
     summary: EncounterSummary,
     snapshot: CombatSnapshot,
@@ -62,15 +89,10 @@ pub struct AppState {
     pub engine: Arc<Mutex<CombatEngine>>,
     pub stop_flag: Arc<Mutex<Option<Arc<AtomicBool>>>>,
     pub session_id: Arc<AtomicU64>,
-    pub capturing: Arc<AtomicBool>,
+    pub status: CaptureStatusHandles,
     pub auto_reset_sec: Arc<AtomicU64>,
-    pub scanning_count: Arc<AtomicUsize>,
     pub active_workers: Arc<AtomicUsize>,
     pub locked_iface: Arc<AtomicI32>,
-    pub locked_iface_name: Arc<Mutex<Option<String>>>,
-    pub tcp_packets: Arc<AtomicU64>,
-    pub game_frames: Arc<AtomicU64>,
-    pub capture_error: Arc<Mutex<Option<String>>>,
     pub history: Arc<Mutex<Vec<EncounterRecord>>>,
     pub next_history_id: Arc<AtomicU64>,
     pub click_through: Arc<AtomicBool>,
@@ -78,24 +100,7 @@ pub struct AppState {
     pub game_focused: Arc<AtomicBool>,
     pub p2p_enabled: Arc<AtomicBool>,
     pub p2p_stop: Arc<AtomicBool>,
-}
-
-fn build_status(
-    capturing: &AtomicBool,
-    scanning_count: &AtomicUsize,
-    locked_iface_name: &Mutex<Option<String>>,
-    tcp_packets: &AtomicU64,
-    game_frames: &AtomicU64,
-    capture_error: &Mutex<Option<String>>,
-) -> CaptureStatusPayload {
-    CaptureStatusPayload {
-        capturing: capturing.load(Ordering::Relaxed),
-        scanning_count: scanning_count.load(Ordering::Relaxed),
-        locked_iface: locked_iface_name.lock().ok().and_then(|g| g.clone()),
-        tcp_packets: tcp_packets.load(Ordering::Relaxed),
-        game_frames: game_frames.load(Ordering::Relaxed),
-        error: capture_error.lock().ok().and_then(|g| g.clone()),
-    }
+    pub overlay_handle: Arc<Mutex<Option<OverlayControllerHandle>>>,
 }
 
 fn now_epoch_ms() -> u64 {
@@ -149,6 +154,17 @@ fn start_capture_inner(
     state: &AppState,
     iface_hint: Option<String>,
 ) -> Result<String, String> {
+    // P1-03: 先解析并校验目标网卡，成功后再停止旧会话，避免切网卡失败导致 capturing 卡死在 true
+    let targets: Vec<NetInterface> = match iface_hint.as_deref().map(str::trim) {
+        Some(h) if !h.is_empty() && !h.eq_ignore_ascii_case("auto") => {
+            vec![pick_interface(Some(h))?]
+        }
+        _ => list_candidate_interfaces()?,
+    };
+    if targets.is_empty() {
+        return Err("未找到可用的抓包网卡".to_string());
+    }
+
     // 为本次监听创建独立会话 ID 与停止标志，彻底隔离旧会话线程，防止切网卡竞态双倍计伤
     if let Ok(mut guard) = state.stop_flag.lock() {
         if let Some(old) = guard.take() {
@@ -161,28 +177,18 @@ fn start_capture_inner(
         *guard = Some(my_stop.clone());
     }
 
-    let targets: Vec<NetInterface> = match iface_hint.as_deref().map(str::trim) {
-        Some(h) if !h.is_empty() && !h.eq_ignore_ascii_case("auto") => {
-            vec![pick_interface(Some(h))?]
-        }
-        _ => list_candidate_interfaces()?,
-    };
-    if targets.is_empty() {
-        state.capturing.store(false, Ordering::Relaxed);
-        return Err("未找到可用的抓包网卡".to_string());
-    }
-
     let scan_n = targets.len();
-    state.capturing.store(true, Ordering::Relaxed);
-    state.scanning_count.store(scan_n, Ordering::Relaxed);
+    let status = &state.status;
+    status.capturing.store(true, Ordering::Relaxed);
+    status.scanning_count.store(scan_n, Ordering::Relaxed);
     state.active_workers.store(scan_n, Ordering::Relaxed);
     state.locked_iface.store(-1, Ordering::Relaxed);
-    state.tcp_packets.store(0, Ordering::Relaxed);
-    state.game_frames.store(0, Ordering::Relaxed);
-    if let Ok(mut g) = state.locked_iface_name.lock() {
+    status.tcp_packets.store(0, Ordering::Relaxed);
+    status.game_frames.store(0, Ordering::Relaxed);
+    if let Ok(mut g) = status.locked_iface_name.lock() {
         *g = None;
     }
-    if let Ok(mut g) = state.capture_error.lock() {
+    if let Ok(mut g) = status.capture_error.lock() {
         *g = None;
     }
     if let Ok(mut eng) = state.engine.lock() {
@@ -191,15 +197,7 @@ fn start_capture_inner(
         let _ = app.emit("dps_update", snap);
     }
 
-    let init_status = build_status(
-        &state.capturing,
-        &state.scanning_count,
-        &state.locked_iface_name,
-        &state.tcp_packets,
-        &state.game_frames,
-        &state.capture_error,
-    );
-    let _ = app.emit("capture_status", init_status);
+    status.emit(&app);
 
     let msg = if scan_n == 1 {
         format!("已启动监听: {}", targets[0].description)
@@ -215,14 +213,9 @@ fn start_capture_inner(
         let app_c = app.clone();
         let stop_shared = my_stop.clone();
         let session_id = state.session_id.clone();
-        let capturing = state.capturing.clone();
-        let scanning_count = state.scanning_count.clone();
+        let status_c = state.status.clone();
         let active_workers = state.active_workers.clone();
         let locked_iface = state.locked_iface.clone();
-        let locked_iface_name = state.locked_iface_name.clone();
-        let tcp_packets = state.tcp_packets.clone();
-        let game_frames = state.game_frames.clone();
-        let capture_error = state.capture_error.clone();
         let engine = state.engine.clone();
         let auto_reset_sec = state.auto_reset_sec.clone();
         let history = state.history.clone();
@@ -248,7 +241,7 @@ fn start_capture_inner(
                     return;
                 }
 
-                tcp_packets.fetch_add(1, Ordering::Relaxed);
+                status_c.tcp_packets.fetch_add(1, Ordering::Relaxed);
 
                 let frames = decoder.feed(
                     seg.ts,
@@ -273,18 +266,10 @@ fn start_capture_inner(
                         .compare_exchange(-1, my_idx, Ordering::SeqCst, Ordering::Relaxed)
                         .is_ok()
                     {
-                        if let Ok(mut g) = locked_iface_name.lock() {
+                        if let Ok(mut g) = status_c.locked_iface_name.lock() {
                             *g = Some(dev_desc.clone());
                         }
-                        let st = build_status(
-                            &capturing,
-                            &scanning_count,
-                            &locked_iface_name,
-                            &tcp_packets,
-                            &game_frames,
-                            &capture_error,
-                        );
-                        let _ = app_c.emit("capture_status", st);
+                        status_c.emit(&app_c);
                         last_status_emit = Instant::now();
                     }
                 }
@@ -325,7 +310,7 @@ fn start_capture_inner(
                             }
                         }
                         if n_game > 0 {
-                            game_frames.fetch_add(n_game, Ordering::Relaxed);
+                            status_c.game_frames.fetch_add(n_game, Ordering::Relaxed);
                         }
                         if last_dps_emit.elapsed() >= Duration::from_millis(120) {
                             let snap = eng.snapshot();
@@ -341,15 +326,7 @@ fn start_capture_inner(
                 if last_status_emit.elapsed() >= Duration::from_millis(500) {
                     let cur_locked = locked_iface.load(Ordering::Relaxed);
                     if cur_locked == -1 || cur_locked == my_idx {
-                        let st = build_status(
-                            &capturing,
-                            &scanning_count,
-                            &locked_iface_name,
-                            &tcp_packets,
-                            &game_frames,
-                            &capture_error,
-                        );
-                        let _ = app_c.emit("capture_status", st);
+                        status_c.emit(&app_c);
                         last_status_emit = Instant::now();
                     }
                 }
@@ -359,7 +336,7 @@ fn start_capture_inner(
                 return;
             }
             if let Err(err) = res {
-                if let Ok(mut g) = capture_error.lock() {
+                if let Ok(mut g) = status_c.capture_error.lock() {
                     if g.is_none() {
                         *g = Some(friendly_capture_error(&dev_desc, &err));
                     }
@@ -368,17 +345,9 @@ fn start_capture_inner(
 
             let left = active_workers.fetch_sub(1, Ordering::AcqRel).saturating_sub(1);
             if left == 0 && session_id.load(Ordering::Relaxed) == my_session_id {
-                capturing.store(false, Ordering::Relaxed);
+                status_c.capturing.store(false, Ordering::Relaxed);
             }
-            let st = build_status(
-                &capturing,
-                &scanning_count,
-                &locked_iface_name,
-                &tcp_packets,
-                &game_frames,
-                &capture_error,
-            );
-            let _ = app_c.emit("capture_status", st);
+            status_c.emit(&app_c);
         });
     }
 
@@ -386,29 +355,30 @@ fn start_capture_inner(
 }
 
 #[tauri::command]
-fn list_interfaces() -> Result<Vec<NetInterface>, String> {
-    pcap_capture::list_interfaces()
+async fn list_interfaces() -> Result<Vec<NetInterface>, String> {
+    tauri::async_runtime::spawn_blocking(pcap_capture::list_interfaces)
+        .await
+        .map_err(|e| format!("枚举网卡任务失败: {e}"))?
 }
 
 #[tauri::command]
 fn get_capture_status(state: State<'_, AppState>) -> Result<CaptureStatusPayload, String> {
-    Ok(build_status(
-        &state.capturing,
-        &state.scanning_count,
-        &state.locked_iface_name,
-        &state.tcp_packets,
-        &state.game_frames,
-        &state.capture_error,
-    ))
+    Ok(state.status.snapshot())
 }
 
 #[tauri::command]
-fn start_capture(
+async fn start_capture(
     app: AppHandle,
-    state: State<'_, AppState>,
     iface_hint: Option<String>,
 ) -> Result<String, String> {
-    start_capture_inner(app, &state, iface_hint)
+    let app_clone = app.clone();
+    let app_for_state = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let st = app_for_state.state::<AppState>();
+        start_capture_inner(app_clone, &st, iface_hint)
+    })
+    .await
+    .map_err(|e| format!("启动监听任务失败: {e}"))?
 }
 
 #[tauri::command]
@@ -419,16 +389,8 @@ fn stop_capture(app: AppHandle, state: State<'_, AppState>) -> Result<(), String
         }
     }
     state.session_id.fetch_add(1, Ordering::SeqCst);
-    state.capturing.store(false, Ordering::Relaxed);
-    let st = build_status(
-        &state.capturing,
-        &state.scanning_count,
-        &state.locked_iface_name,
-        &state.tcp_packets,
-        &state.game_frames,
-        &state.capture_error,
-    );
-    let _ = app.emit("capture_status", st);
+    state.status.capturing.store(false, Ordering::Relaxed);
+    state.status.emit(&app);
     Ok(())
 }
 
@@ -503,11 +465,15 @@ fn set_overlay_pin(
 }
 
 #[tauri::command]
-fn load_replay(state: State<'_, AppState>, path: String) -> Result<CombatSnapshot, String> {
-    let snap = {
-        let mut eng = state.engine.lock().map_err(|_| "锁冲突".to_string())?;
-        eng.load_jsonl_replay(&path)?
-    };
+async fn load_replay(state: State<'_, AppState>, path: String) -> Result<CombatSnapshot, String> {
+    // P2-02 & P2-03: 在后台线程用独立临时 CombatEngine 解析回放，绝不阻塞主线程或污染实时战斗/P2P 房间
+    let path_c = path.clone();
+    let snap = tauri::async_runtime::spawn_blocking(move || {
+        let mut tmp_eng = CombatEngine::new();
+        tmp_eng.load_jsonl_replay(&path_c)
+    })
+    .await
+    .map_err(|e| format!("加载回放任务失败: {e}"))??;
     let label = Path::new(&path)
         .file_name()
         .and_then(|n| n.to_str())
@@ -557,7 +523,13 @@ fn set_k_override(state: State<'_, AppState>, k: Option<f64>) -> Result<CombatSn
 }
 
 #[tauri::command]
-fn list_replay_files(dir: Option<String>) -> Result<Vec<ReplayFileItem>, String> {
+async fn list_replay_files(dir: Option<String>) -> Result<Vec<ReplayFileItem>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_replay_files_sync(dir))
+        .await
+        .map_err(|e| format!("读取回放目录任务失败: {e}"))?
+}
+
+fn list_replay_files_sync(dir: Option<String>) -> Result<Vec<ReplayFileItem>, String> {
     let mut candidates: Vec<String> = match dir {
         Some(d) if !d.trim().is_empty() => vec![d],
         _ => {
@@ -688,19 +660,30 @@ fn write_startup_error(msg: &str) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    // P3-06: 恢复 unwind 并注册轻量崩溃日志 hook，避免单线程 panic 静默带走进程
+    std::panic::set_hook(Box::new(|info| {
+        let log_dir = resolve_writable_webview_dir();
+        let _ = fs::create_dir_all(&log_dir);
+        let msg = format!("[{}] panic: {info}\n", now_epoch_ms());
+        let _ = fs::write(log_dir.join("last_panic.log"), &msg);
+        eprintln!("{msg}");
+    }));
+
     let state = AppState {
         engine: Arc::new(Mutex::new(CombatEngine::new())),
         stop_flag: Arc::new(Mutex::new(None)),
         session_id: Arc::new(AtomicU64::new(0)),
-        capturing: Arc::new(AtomicBool::new(false)),
+        status: CaptureStatusHandles {
+            capturing: Arc::new(AtomicBool::new(false)),
+            scanning_count: Arc::new(AtomicUsize::new(0)),
+            locked_iface_name: Arc::new(Mutex::new(None)),
+            tcp_packets: Arc::new(AtomicU64::new(0)),
+            game_frames: Arc::new(AtomicU64::new(0)),
+            capture_error: Arc::new(Mutex::new(None)),
+        },
         auto_reset_sec: Arc::new(AtomicU64::new(15)),
-        scanning_count: Arc::new(AtomicUsize::new(0)),
         active_workers: Arc::new(AtomicUsize::new(0)),
         locked_iface: Arc::new(AtomicI32::new(-1)),
-        locked_iface_name: Arc::new(Mutex::new(None)),
-        tcp_packets: Arc::new(AtomicU64::new(0)),
-        game_frames: Arc::new(AtomicU64::new(0)),
-        capture_error: Arc::new(Mutex::new(None)),
         history: Arc::new(Mutex::new(Vec::new())),
         next_history_id: Arc::new(AtomicU64::new(1)),
         click_through: Arc::new(AtomicBool::new(false)),
@@ -708,9 +691,10 @@ pub fn run() {
         game_focused: Arc::new(AtomicBool::new(false)),
         p2p_enabled: Arc::new(AtomicBool::new(true)),
         p2p_stop: Arc::new(AtomicBool::new(false)),
+        overlay_handle: Arc::new(Mutex::new(None)),
     };
 
-    tauri::Builder::default()
+    let app = tauri::Builder::default()
         .manage(state)
         .setup(|app| {
             let data_dir = resolve_writable_webview_dir();
@@ -721,17 +705,20 @@ pub fn run() {
                 {
                     Ok(win) => {
                         let st = app.state::<AppState>();
-                        // 1) 启动游戏内覆盖层控制器（智能置顶 + 最小化 + 全局 F8 穿透）
-                        spawn_overlay_controller(
+                        // 1) 启动游戏内覆盖层控制器（智能置顶 + 最小化 + 全局 Alt+F8 穿透）
+                        let ov_handle = spawn_overlay_controller(
                             app.handle().clone(),
                             win,
                             st.click_through.clone(),
                             st.pinned.clone(),
                             st.game_focused.clone(),
                         );
+                        if let Ok(mut g) = st.overlay_handle.lock() {
+                            *g = ov_handle;
+                        }
                         // 2) 启动即默认自动多网卡探测监听
                         if let Err(err) = start_capture_inner(app.handle().clone(), &st, None) {
-                            if let Ok(mut g) = st.capture_error.lock() {
+                            if let Ok(mut g) = st.status.capture_error.lock() {
                                 *g = Some(err);
                             }
                         }
@@ -781,6 +768,23 @@ pub fn run() {
             view_encounter,
             delete_encounter
         ])
-        .run(tauri::generate_context!())
-        .expect("启动 Tauri 应用失败");
+        .build(tauri::generate_context!())
+        .expect("构建 Tauri 应用失败");
+
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            let st = app_handle.state::<AppState>();
+            if let Ok(mut guard) = st.stop_flag.lock() {
+                if let Some(old) = guard.take() {
+                    old.store(true, Ordering::SeqCst);
+                }
+            }
+            st.p2p_stop.store(true, Ordering::SeqCst);
+            if let Ok(mut g) = st.overlay_handle.lock() {
+                if let Some(h) = g.take() {
+                    h.shutdown();
+                }
+            };
+        }
+    });
 }
