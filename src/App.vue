@@ -48,6 +48,7 @@ interface PlayerRow {
   target_rdps_received: Record<string, number>;
   skills: SkillRow[];
   heal_skills: SkillRow[];
+  timeline?: TimelinePoint[];
 }
 
 interface ConcertoCoverage {
@@ -149,6 +150,7 @@ const showReplaySection = ref(false);
 const statusMsg = ref("自动监听中");
 const selectedTarget = ref<string>("all");
 const selectedPlayerUuid = ref<string | null>(null);
+const modalRestoreSize = ref<{ width: number; height: number } | null>(null);
 const viewingHistoryLabel = ref<string | null>(null);
 const selectedIface = ref<string>("auto");
 const netInterfaces = ref<NetInterface[]>([]);
@@ -420,8 +422,37 @@ async function togglePin() {
   }
 }
 
-function openPlayerDetail(uuid: string) {
+async function openPlayerDetail(uuid: string) {
   selectedPlayerUuid.value = uuid;
+  try {
+    const factor = await win.scaleFactor();
+    const sz = await win.innerSize();
+    const curW = Math.round(sz.width / factor);
+    const curH = Math.round(sz.height / factor);
+    if (curW < 640 || curH < 540) {
+      if (!modalRestoreSize.value) {
+        modalRestoreSize.value = { width: curW, height: curH };
+      }
+      await win.setSize(
+        new LogicalSize(Math.max(curW, 660), Math.max(curH, 560))
+      );
+    }
+  } catch {
+    // 浏览器预览或无窗口权限时忽略
+  }
+}
+
+async function closePlayerDetail() {
+  selectedPlayerUuid.value = null;
+  const restore = modalRestoreSize.value;
+  if (restore) {
+    modalRestoreSize.value = null;
+    try {
+      await win.setSize(new LogicalSize(restore.width, restore.height));
+    } catch {
+      // ignore
+    }
+  }
 }
 
 async function refreshHistoryAndReplays() {
@@ -466,7 +497,7 @@ async function loadReplayByPath(path: string) {
     snapshot.value = snap;
     viewingHistoryLabel.value = null;
     selectedTarget.value = "all";
-    selectedPlayerUuid.value = null;
+    void closePlayerDetail();
     await refreshHistoryAndReplays();
     statusMsg.value = `已加载 ${snap.event_count} 条`;
     tab.value = "adps";
@@ -481,7 +512,7 @@ async function openEncounter(item: EncounterSummary) {
     snapshot.value = snap;
     viewingHistoryLabel.value = item.label;
     selectedTarget.value = "all";
-    selectedPlayerUuid.value = null;
+    void closePlayerDetail();
     tab.value = "adps";
   } catch (err) {
     statusMsg.value = `读取失败: ${err}`;
@@ -502,7 +533,7 @@ function exitHistoryView() {
   viewingHistoryLabel.value = null;
   snapshot.value = liveSnapshot.value;
   selectedTarget.value = "all";
-  selectedPlayerUuid.value = null;
+  void closePlayerDetail();
 }
 
 async function resetCombat() {
@@ -512,7 +543,7 @@ async function resetCombat() {
     snapshot.value = snap;
     viewingHistoryLabel.value = null;
     selectedTarget.value = "all";
-    selectedPlayerUuid.value = null;
+    void closePlayerDetail();
     await refreshHistoryAndReplays();
     statusMsg.value = "已重置";
   } catch (err) {
@@ -664,6 +695,7 @@ onMounted(async () => {
       overlayState.value = ev.payload;
     });
     unlistenResized = await win.onResized(async () => {
+      if (modalRestoreSize.value !== null) return;
       if (resizeSaveTimer) window.clearTimeout(resizeSaveTimer);
       resizeSaveTimer = window.setTimeout(async () => {
         try {
@@ -1129,7 +1161,9 @@ onUnmounted(() => {
       :player="selectedPlayer"
       :combat-time-sec="snapshot.combat_time_sec"
       :mode="tab === 'heal' ? 'heal' : 'damage'"
-      @close="selectedPlayerUuid = null"
+      :is-history="!!viewingHistoryLabel || snapshot.source_mode === 'replay'"
+      :fallback-timeline="snapshot.timeline"
+      @close="closePlayerDetail"
     />
   </div>
 </template>

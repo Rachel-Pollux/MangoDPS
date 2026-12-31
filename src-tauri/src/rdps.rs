@@ -260,6 +260,7 @@ pub struct PlayerRow {
     pub target_rdps_received: HashMap<String, f64>,
     pub skills: Vec<SkillRow>,
     pub heal_skills: Vec<SkillRow>,
+    pub timeline: Vec<TimelinePoint>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -292,6 +293,9 @@ pub struct TimelinePoint {
     pub ndps: f64,
     pub inst_adps: f64,
     pub inst_rdps: f64,
+    pub inst_1s_adps: f64,
+    pub heal_hps: f64,
+    pub inst_1s_heal: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -347,6 +351,7 @@ struct SecDamage {
     adps: f64,
     rdps_recv: f64,
     rdps_given: f64,
+    heal: f64,
 }
 
 #[derive(Debug, Clone)]
@@ -768,6 +773,15 @@ impl CombatEngine {
                         hs.crit_hits += 1;
                     }
                     hs.c_skill = c_skill;
+                    if let Some(first_ts) = self.first_dmg_ts {
+                        let sec = (ts - first_ts).max(0.0).floor() as u32;
+                        self.sec_buckets
+                            .entry(sec)
+                            .or_default()
+                            .entry(effective_owner)
+                            .or_default()
+                            .heal += dev.damage as f64;
+                    }
                     continue;
                 }
 
@@ -1517,6 +1531,7 @@ impl CombatEngine {
                         .collect(),
                     skills: build_skill_rows(&st.skills),
                     heal_skills: build_skill_rows(&st.heal_skills),
+                    timeline: self.build_timeline(Some(uid)),
                 }
             })
             .collect();
@@ -1547,7 +1562,14 @@ impl CombatEngine {
         let focus_uuid = self
             .self_uuid
             .or_else(|| rows.first().and_then(|r| r.uuid.parse::<u64>().ok()));
-        let timeline = self.build_timeline(focus_uuid);
+        let timeline = focus_uuid
+            .and_then(|fu| {
+                let fu_str = fu.to_string();
+                rows.iter()
+                    .find(|r| r.uuid == fu_str)
+                    .map(|r| r.timeline.clone())
+            })
+            .unwrap_or_else(|| self.build_timeline(focus_uuid));
 
         let coverage = if self.first_dmg_ts.is_none() {
             ConcertoCoverage::default()
@@ -1601,6 +1623,7 @@ impl CombatEngine {
         let mut cum_dmg = 0.0;
         let mut cum_recv = 0.0;
         let mut cum_given = 0.0;
+        let mut cum_heal = 0.0;
         let mut full = Vec::with_capacity((max_sec + 1) as usize);
 
         for sec in 0..=max_sec {
@@ -1615,6 +1638,7 @@ impl CombatEngine {
             cum_dmg += sd.adps;
             cum_recv += sd.rdps_recv;
             cum_given += sd.rdps_given;
+            cum_heal += sd.heal;
 
             let t_sec = (sec + 1) as f64;
             let win_start = sec.saturating_sub(2) as usize;
@@ -1633,18 +1657,29 @@ impl CombatEngine {
                 ndps: (cum_dmg - cum_recv).max(0.0) / t_sec,
                 inst_adps: win_a / win_len,
                 inst_rdps: win_r / win_len,
+                inst_1s_adps: sd.adps,
+                heal_hps: cum_heal / t_sec,
+                inst_1s_heal: sd.heal,
             });
         }
 
-        if full.len() <= 180 {
+        if full.len() <= 240 {
             return full;
         }
-        let step = (full.len() as f64 / 180.0).ceil() as usize;
-        let mut out: Vec<TimelinePoint> = full.iter().step_by(step.max(1)).cloned().collect();
-        if let (Some(last_full), Some(last_out)) = (full.last(), out.last()) {
-            if last_full.sec != last_out.sec {
-                out.push(last_full.clone());
-            }
+        let step = ((full.len() as f64) / 240.0).ceil() as usize;
+        let step = step.max(1);
+        let mut out: Vec<TimelinePoint> = Vec::with_capacity(241);
+        for chunk in full.chunks(step) {
+            let mut pt = chunk.last().cloned().expect("chunk 非空");
+            pt.inst_1s_adps = chunk
+                .iter()
+                .map(|c| c.inst_1s_adps)
+                .fold(0.0f64, f64::max);
+            pt.inst_1s_heal = chunk
+                .iter()
+                .map(|c| c.inst_1s_heal)
+                .fold(0.0f64, f64::max);
+            out.push(pt);
         }
         out
     }
@@ -1885,6 +1920,49 @@ mod tests {
         assert!((rows[0].avg_damage - 1200.0).abs() < 1e-6);
         assert!((rows[0].crit_rate - (5.0 / 15.0)).abs() < 1e-6);
         assert_eq!(rows[1].name, "英勇盾击");
+    }
+
+    #[test]
+    fn test_player_timeline_has_1s_inst_and_heal() {
+        let mut eng = CombatEngine::new();
+        eng.first_dmg_ts = Some(100.0);
+        eng.last_dmg_ts = Some(101.5);
+        eng.self_uuid = Some(123456);
+        eng.self_uuid_confirmed = true;
+        eng.players.entry(123456).or_default().total_damage = 15000.0;
+        eng.players.entry(123456).or_default().total_heal = 3500.0;
+        eng.sec_buckets.entry(0).or_default().insert(
+            123456,
+            SecDamage {
+                adps: 10000.0,
+                rdps_recv: 0.0,
+                rdps_given: 0.0,
+                heal: 2000.0,
+            },
+        );
+        eng.sec_buckets.entry(1).or_default().insert(
+            123456,
+            SecDamage {
+                adps: 5000.0,
+                rdps_recv: 0.0,
+                rdps_given: 0.0,
+                heal: 1500.0,
+            },
+        );
+
+        let snap = eng.snapshot();
+        let me = snap.players.iter().find(|p| p.uuid == "123456").unwrap();
+        assert_eq!(me.timeline.len(), 2);
+        assert_eq!(me.timeline[0].sec, 0);
+        assert_eq!(me.timeline[1].sec, 1);
+        assert!((me.timeline[0].inst_1s_adps - 10000.0).abs() < 1e-6);
+        assert!((me.timeline[0].adps - 10000.0).abs() < 1e-6);
+        assert!((me.timeline[1].inst_1s_adps - 5000.0).abs() < 1e-6);
+        assert!((me.timeline[1].adps - 7500.0).abs() < 1e-6);
+        assert!((me.timeline[0].inst_1s_heal - 2000.0).abs() < 1e-6);
+        assert!((me.timeline[0].heal_hps - 2000.0).abs() < 1e-6);
+        assert!((me.timeline[1].inst_1s_heal - 1500.0).abs() < 1e-6);
+        assert!((me.timeline[1].heal_hps - 1750.0).abs() < 1e-6);
     }
 
     #[test]
