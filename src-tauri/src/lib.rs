@@ -10,8 +10,8 @@ pub mod zproto;
 use overlay::{spawn_overlay_controller, OverlayControllerHandle, OverlayStatePayload};
 use pcap_capture::{list_candidate_interfaces, pick_interface, run_capture_loop, NetInterface};
 use rdps::{
-    AttrItem, CombatEngine, CombatSnapshot, MID_PLAYER_INFO, SERVICE_PLAYER_INFO, SERVICE_SCENE,
-    SERVICE_SCENE_ROUTE,
+    AttrItem, CombatEngine, CombatSnapshot, DummyMode, MID_PLAYER_INFO, SERVICE_PLAYER_INFO,
+    SERVICE_SCENE, SERVICE_SCENE_ROUTE,
 };
 use serde::Serialize;
 use std::fs;
@@ -524,6 +524,37 @@ fn set_k_override(state: State<'_, AppState>, k: Option<f64>) -> Result<CombatSn
 }
 
 #[tauri::command]
+fn set_dummy_mode(
+    mode: String,
+    state: State<'_, AppState>,
+    app: AppHandle,
+) -> Result<CombatSnapshot, String> {
+    let next_mode = DummyMode::from_str_code(&mode);
+    let (prev_snap, next_snap) = {
+        let mut eng = state.engine.lock().map_err(|_| "锁冲突".to_string())?;
+        let changed = eng.dummy_mode() != next_mode;
+        let prev = if changed { Some(eng.snapshot()) } else { None };
+        if changed {
+            eng.reset();
+            eng.set_dummy_mode(next_mode);
+        }
+        (prev, eng.snapshot())
+    };
+    if let Some(prev) = prev_snap {
+        if prev.event_count > 0 {
+            let label = prev
+                .targets
+                .first()
+                .map(|t| format!("实时 · {}", t.name))
+                .unwrap_or_else(|| "实时战斗".to_string());
+            archive_snapshot(&state, prev, label);
+        }
+    }
+    let _ = app.emit("combat_snapshot", &next_snap);
+    Ok(next_snap)
+}
+
+#[tauri::command]
 async fn list_replay_files(dir: Option<String>) -> Result<Vec<ReplayFileItem>, String> {
     tauri::async_runtime::spawn_blocking(move || list_replay_files_sync(dir))
         .await
@@ -764,6 +795,7 @@ pub fn run() {
             get_live_attributes,
             end_combat,
             set_k_override,
+            set_dummy_mode,
             list_replay_files,
             list_encounter_history,
             view_encounter,

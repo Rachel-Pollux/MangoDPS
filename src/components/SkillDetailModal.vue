@@ -1,6 +1,7 @@
 <!-- SPDX-License-Identifier: AGPL-3.0-only -->
 <script setup lang="ts">
 import { computed, onMounted, onUnmounted, ref } from "vue";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import DpsChart, { type TimelinePoint } from "./DpsChart.vue";
 
 export interface SkillRow {
@@ -15,6 +16,7 @@ export interface SkillRow {
 
 export interface PlayerDetail {
   uuid: string;
+  uid?: string;
   name: string;
   job: string;
   job_color: string;
@@ -59,6 +61,24 @@ const sortKey = ref<SortKey>("total_damage");
 const sortDesc = ref(true);
 
 const isHeal = computed(() => props.mode === "heal");
+
+const displayPlayerUid = computed(() => {
+  if (props.player.uid && props.player.uid.length > 0) {
+    return props.player.uid;
+  }
+  try {
+    const raw = BigInt(props.player.uuid);
+    return raw >= 0x10000n ? (raw >> 16n).toString() : raw.toString();
+  } catch {
+    return props.player.uuid;
+  }
+});
+
+function onDragStart(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (target?.closest("button, input, select")) return;
+  getCurrentWindow().startDragging().catch(() => {});
+}
 
 const safeDur = computed(() => Math.max(1, props.combatTimeSec));
 
@@ -153,8 +173,8 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
 <template>
   <div class="detail-mask" @click.self="emit('close')">
     <div class="detail-card">
-      <!-- 顶部标题栏 + 金色底线 -->
-      <div class="detail-head">
+      <!-- 顶部标题栏 + 金色底线（支持直接拖动窗口） -->
+      <div class="detail-head" @mousedown="onDragStart">
         <div class="detail-title-wrap">
           <span class="detail-mode-pill" :class="isHistory ? 'history' : 'live'">
             {{ isHistory ? "历史" : "实时" }}
@@ -168,7 +188,7 @@ onUnmounted(() => window.removeEventListener("keydown", onKeyDown));
 
       <!-- 玩家元信息栏 -->
       <div class="detail-meta">
-        <span class="meta-item">UUID <strong>{{ player.uuid }}</strong></span>
+        <span class="meta-item">玩家编号 <strong>{{ displayPlayerUid }}</strong></span>
         <span class="meta-item">名称 <strong>{{ player.name }}</strong></span>
         <span class="meta-item">职业 <strong>{{ player.job }}</strong></span>
         <span v-if="player.score > 0" class="meta-item">

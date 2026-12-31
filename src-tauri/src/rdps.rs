@@ -246,9 +246,63 @@ pub struct SkillRow {
     pub c_skill: f64,
 }
 
+/// 协会两个常用单木桩的静态实体编号（`target_uuid >> 16`），已通过本地实机抓包 `cap_20261224_035342.jsonl` 确认。
+pub const GUILD_DUMMY_ELITE_ENEMY_UID: u64 = 75; // 精英敌方木桩（中桩，模板 115）
+pub const GUILD_DUMMY_ELITE_GUARD_UID: u64 = 179; // 精英守护木桩（T 桩，模板 122）
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DummyMode {
+    #[default]
+    Off,
+    AutoSingle,
+    EliteEnemy,
+    EliteGuard,
+}
+
+impl DummyMode {
+    pub fn from_str_code(code: &str) -> Self {
+        match code.trim() {
+            "auto" => Self::AutoSingle,
+            "enemy_75" => Self::EliteEnemy,
+            "guard_179" => Self::EliteGuard,
+            _ => Self::Off,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::AutoSingle => "auto",
+            Self::EliteEnemy => "enemy_75",
+            Self::EliteGuard => "guard_179",
+        }
+    }
+}
+
+/// 将 64 位实体 UUID 换算为游戏内短编号（实测：`uuid >> 16`，如 `6217073280 -> 94865`）。
+#[inline]
+pub fn player_short_uid(uuid: u64) -> u64 {
+    if uuid >= 0x1_0000 {
+        uuid >> 16
+    } else {
+        uuid
+    }
+}
+
+fn known_guild_dummy_name(target_uuid: u64) -> Option<&'static str> {
+    match player_short_uid(target_uuid) {
+        GUILD_DUMMY_ELITE_ENEMY_UID => Some("精英敌方木桩"),
+        GUILD_DUMMY_ELITE_GUARD_UID => Some("精英守护木桩"),
+        70 | 71 | 72 | 73 | 76 => Some("敌方木桩"),
+        173..=177 => Some("友方木桩"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct PlayerRow {
     pub uuid: String,
+    pub uid: String,
     pub name: String,
     pub job: String,
     pub job_color: String,
@@ -321,6 +375,8 @@ pub struct CombatSnapshot {
     pub targets: Vec<TargetSummary>,
     pub players: Vec<PlayerRow>,
     pub timeline: Vec<TimelinePoint>,
+    pub dummy_mode: String,
+    pub locked_dummy_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -412,6 +468,8 @@ pub struct CombatEngine {
     first_dmg_ts: Option<f64>,
     last_dmg_ts: Option<f64>,
     pub event_count: u64,
+    dummy_mode: DummyMode,
+    locked_dummy_uid: Option<u64>,
     players: HashMap<u64, PlayerStats>,
     targets: HashMap<u64, TargetStats>,
     sec_buckets: BTreeMap<u32, HashMap<u64, SecDamage>>,
@@ -459,6 +517,8 @@ impl CombatEngine {
             first_dmg_ts: None,
             last_dmg_ts: None,
             event_count: 0,
+            dummy_mode: DummyMode::Off,
+            locked_dummy_uid: None,
             players: HashMap::new(),
             targets: HashMap::new(),
             sec_buckets: BTreeMap::new(),
@@ -478,12 +538,22 @@ impl CombatEngine {
         self.cov_tier2_sec = 0.0;
         self.cov_tier3_sec = 0.0;
         self.event_count = 0;
+        self.locked_dummy_uid = None;
         self.players.clear();
         self.targets.clear();
         self.sec_buckets.clear();
         if !self.self_uuid_confirmed {
             self.self_uuid = None;
         }
+    }
+
+    pub fn set_dummy_mode(&mut self, mode: DummyMode) {
+        self.dummy_mode = mode;
+        self.locked_dummy_uid = None;
+    }
+
+    pub fn dummy_mode(&self) -> DummyMode {
+        self.dummy_mode
     }
 
     pub fn last_damage_ts(&self) -> Option<f64> {
@@ -797,6 +867,33 @@ impl CombatEngine {
                 // 忽略打到自己身上的异常非伤害事件
                 if dev.target_uuid == Some(effective_owner) {
                     continue;
+                }
+
+                // 协会打桩模式：仅记录单个目标木桩伤害，防止 AOE 溅射周围小木桩
+                if self.dummy_mode != DummyMode::Off {
+                    let short_tgt = dev.target_uuid.map(player_short_uid);
+                    let allowed = match self.dummy_mode {
+                        DummyMode::Off => true,
+                        DummyMode::EliteEnemy => short_tgt == Some(GUILD_DUMMY_ELITE_ENEMY_UID),
+                        DummyMode::EliteGuard => short_tgt == Some(GUILD_DUMMY_ELITE_GUARD_UID),
+                        DummyMode::AutoSingle => match self.locked_dummy_uid {
+                            Some(locked) => short_tgt == Some(locked),
+                            None => {
+                                if matches!(
+                                    short_tgt,
+                                    Some(GUILD_DUMMY_ELITE_ENEMY_UID | GUILD_DUMMY_ELITE_GUARD_UID)
+                                ) {
+                                    self.locked_dummy_uid = short_tgt;
+                                    true
+                                } else {
+                                    false
+                                }
+                            }
+                        },
+                    };
+                    if !allowed {
+                        continue;
+                    }
                 }
 
                 self.event_count += 1;
@@ -1475,7 +1572,8 @@ impl CombatEngine {
                     .entity_names
                     .get(&tid)
                     .cloned()
-                    .unwrap_or_else(|| format!("目标 #{}", tid % 10000)),
+                    .or_else(|| known_guild_dummy_name(tid).map(str::to_string))
+                    .unwrap_or_else(|| format!("目标 #{}", player_short_uid(tid))),
                 total_damage: st.total_damage,
                 hits: st.hits,
             })
@@ -1504,6 +1602,7 @@ impl CombatEngine {
                 let build_skill_rows = aggregate_skill_rows;
                 PlayerRow {
                     uuid: uid.to_string(),
+                    uid: player_short_uid(uid).to_string(),
                     name: self.display_name(uid, is_self),
                     job: st.job_label.unwrap_or(default_job).to_string(),
                     job_color: st.job_color.unwrap_or(default_color).to_string(),
@@ -1618,6 +1717,17 @@ impl CombatEngine {
             targets,
             players: rows,
             timeline,
+            dummy_mode: self.dummy_mode.as_str().to_string(),
+            locked_dummy_name: match self.dummy_mode {
+                DummyMode::Off => None,
+                DummyMode::EliteEnemy => Some("精英敌方木桩".to_string()),
+                DummyMode::EliteGuard => Some("精英守护木桩".to_string()),
+                DummyMode::AutoSingle => self.locked_dummy_uid.map(|u| match u {
+                    GUILD_DUMMY_ELITE_ENEMY_UID => "精英敌方木桩".to_string(),
+                    GUILD_DUMMY_ELITE_GUARD_UID => "精英守护木桩".to_string(),
+                    other => format!("木桩 #{other}"),
+                }),
+            },
         }
     }
 
@@ -1994,6 +2104,60 @@ mod tests {
                 "skill_id={skid} 职业或配色不匹配"
             );
         }
+    }
+
+    #[test]
+    fn test_player_short_uid_and_guild_dummy_filter() {
+        use crate::pb::test_util::build_damage_delta;
+
+        assert_eq!(player_short_uid(6_217_073_280), 94_865);
+        assert_eq!(player_short_uid(4_915_264), 75);
+        assert_eq!(player_short_uid(11_731_008), 179);
+
+        let f_75 = build_damage_delta(4_915_264, 0, 1000, 6_217_073_280, 2401); // 精英敌方木桩 #75
+        let f_70 = build_damage_delta(4_587_584, 0, 500, 6_217_073_280, 2401); // 周围小木桩 #70
+        let f_179 = build_damage_delta(11_731_008, 0, 2000, 6_217_073_280, 2401); // 精英守护木桩 #179
+
+        // 1) Off: 全部计入
+        let mut eng = CombatEngine::new();
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_75);
+        eng.on_frame(1.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_70);
+        eng.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179);
+        assert!((eng.snapshot().total_damage - 3500.0).abs() < 1e-6);
+
+        // 2) AutoSingle: 自动锁定首个命中的精英木桩 (#75)，过滤 #70 和 #179
+        eng.reset();
+        eng.set_dummy_mode(DummyMode::AutoSingle);
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_70); // 先溅射小桩，不应锁定
+        eng.on_frame(1.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_75); // 命中 #75，锁定
+        eng.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179); // 忽略 #179
+        let snap_auto = eng.snapshot();
+        assert!((snap_auto.total_damage - 1000.0).abs() < 1e-6);
+        assert_eq!(snap_auto.dummy_mode, "auto");
+        assert_eq!(snap_auto.locked_dummy_name.as_deref(), Some("精英敌方木桩"));
+
+        // reset 后保留 dummy_mode 但释放 locked_dummy_uid，可重新锁定 #179
+        eng.reset();
+        assert_eq!(eng.dummy_mode(), DummyMode::AutoSingle);
+        assert!(eng.snapshot().locked_dummy_name.is_none());
+        eng.on_frame(3.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179);
+        let snap_relock = eng.snapshot();
+        assert!((snap_relock.total_damage - 2000.0).abs() < 1e-6);
+        assert_eq!(snap_relock.locked_dummy_name.as_deref(), Some("精英守护木桩"));
+
+        // 3) EliteEnemy: 仅计 #75
+        eng.reset();
+        eng.set_dummy_mode(DummyMode::EliteEnemy);
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179);
+        eng.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_75);
+        assert!((eng.snapshot().total_damage - 1000.0).abs() < 1e-6);
+
+        // 4) EliteGuard: 仅计 #179
+        eng.reset();
+        eng.set_dummy_mode(DummyMode::EliteGuard);
+        eng.on_frame(1.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_75);
+        eng.on_frame(2.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_179);
+        assert!((eng.snapshot().total_damage - 2000.0).abs() < 1e-6);
     }
 
     #[test]

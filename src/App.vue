@@ -29,6 +29,7 @@ interface TargetSummary {
 
 interface PlayerRow {
   uuid: string;
+  uid?: string;
   name: string;
   job: string;
   job_color: string;
@@ -93,6 +94,8 @@ interface CombatSnapshot {
   targets: TargetSummary[];
   players: PlayerRow[];
   timeline: TimelinePoint[];
+  dummy_mode?: string;
+  locked_dummy_name?: string | null;
 }
 
 interface ReplayFileItem {
@@ -156,6 +159,80 @@ const viewingHistoryLabel = ref<string | null>(null);
 const selectedIface = ref<string>("auto");
 const netInterfaces = ref<NetInterface[]>([]);
 const coverageExpanded = ref(false);
+const viewMenuOpen = ref(false);
+const dummyMenuOpen = ref(false);
+
+const VIEW_OPTIONS: Array<{ value: TabMode; label: string }> = [
+  { value: "adps", label: "aDPS" },
+  { value: "rdps", label: "rDPS" },
+  { value: "compare", label: "对比" },
+  { value: "heal", label: "治疗" },
+  { value: "chart", label: "曲线" },
+  { value: "history", label: "历史" },
+];
+
+const DUMMY_OPTIONS: Array<{ value: string; label: string; desc: string }> = [
+  { value: "off", label: "关闭打桩模式", desc: "正常统计全部目标" },
+  { value: "auto", label: "智能单桩", desc: "自动锁定首个精英木桩 (#75/#179)" },
+  { value: "enemy_75", label: "精英敌方木桩", desc: "仅计中桩 #75" },
+  { value: "guard_179", label: "精英守护木桩", desc: "仅计 T 桩 #179" },
+];
+
+const currentTabLabel = computed(
+  () => VIEW_OPTIONS.find((o) => o.value === tab.value)?.label ?? "aDPS"
+);
+
+const currentDummyMode = computed(() => snapshot.value.dummy_mode ?? "off");
+
+function closeMenus() {
+  viewMenuOpen.value = false;
+  dummyMenuOpen.value = false;
+}
+
+function toggleViewMenu() {
+  const next = !viewMenuOpen.value;
+  closeMenus();
+  viewMenuOpen.value = next;
+}
+
+function toggleDummyMenu() {
+  const next = !dummyMenuOpen.value;
+  closeMenus();
+  dummyMenuOpen.value = next;
+}
+
+function selectViewTab(next: TabMode) {
+  tab.value = next;
+  closeMenus();
+}
+
+async function selectDummyMode(mode: string) {
+  closeMenus();
+  try {
+    const snap = await invoke<CombatSnapshot>("set_dummy_mode", { mode });
+    liveSnapshot.value = snap;
+    snapshot.value = snap;
+    viewingHistoryLabel.value = null;
+    selectedTarget.value = "all";
+    void closePlayerDetail();
+    statusMsg.value = mode === "off" ? "已退出打桩模式" : "已切换协会打桩模式";
+  } catch (err) {
+    statusMsg.value = `切换打桩失败: ${err}`;
+  }
+}
+
+function onGlobalClick(e: MouseEvent) {
+  const target = e.target as HTMLElement | null;
+  if (!target?.closest(".header-dropdown")) {
+    closeMenus();
+  }
+}
+
+function onGlobalKeyDown(e: KeyboardEvent) {
+  if (e.key === "Escape") {
+    closeMenus();
+  }
+}
 
 const overlayState = ref<OverlayStatePayload>({
   click_through: false,
@@ -212,6 +289,8 @@ const liveSnapshot = ref<CombatSnapshot>({
   targets: [],
   players: [],
   timeline: [],
+  dummy_mode: "off",
+  locked_dummy_name: null,
 });
 
 const snapshot = ref<CombatSnapshot>({ ...liveSnapshot.value });
@@ -651,6 +730,8 @@ watch(selectedIface, () => {
 });
 
 onMounted(async () => {
+  window.addEventListener("click", onGlobalClick);
+  window.addEventListener("keydown", onGlobalKeyDown);
   await restoreUserPrefs();
   try {
     appVersion.value = await getVersion();
@@ -734,6 +815,8 @@ onMounted(async () => {
 });
 
 onUnmounted(() => {
+  window.removeEventListener("click", onGlobalClick);
+  window.removeEventListener("keydown", onGlobalKeyDown);
   if (unlisten) unlisten();
   if (unlistenStatus) unlistenStatus();
   if (unlistenOverlay) unlistenOverlay();
@@ -784,25 +867,57 @@ onUnmounted(() => {
         </span>
       </div>
 
-      <div class="tabs">
-        <button class="tab-btn" :class="{ active: tab === 'adps' }" @click="tab = 'adps'">
-          aDPS
-        </button>
-        <button class="tab-btn" :class="{ active: tab === 'rdps' }" @click="tab = 'rdps'">
-          rDPS
-        </button>
-        <button class="tab-btn" :class="{ active: tab === 'compare' }" @click="tab = 'compare'">
-          对比
-        </button>
-        <button class="tab-btn" :class="{ active: tab === 'heal' }" @click="tab = 'heal'">
-          治疗
-        </button>
-        <button class="tab-btn" :class="{ active: tab === 'chart' }" @click="tab = 'chart'">
-          曲线
-        </button>
-        <button class="tab-btn" :class="{ active: tab === 'history' }" @click="tab = 'history'">
-          历史
-        </button>
+      <div class="header-menus">
+        <div class="header-dropdown" @mousedown.stop>
+          <button
+            class="menu-trigger-btn"
+            :class="{ open: viewMenuOpen }"
+            title="切换统计视图"
+            @click.stop="toggleViewMenu"
+          >
+            <span>{{ currentTabLabel }}</span>
+            <span class="menu-caret">▾</span>
+          </button>
+          <div v-if="viewMenuOpen" class="header-menu-pop">
+            <button
+              v-for="opt in VIEW_OPTIONS"
+              :key="opt.value"
+              class="header-menu-item"
+              :class="{ active: tab === opt.value }"
+              @click="selectViewTab(opt.value)"
+            >
+              <span>{{ opt.label }}</span>
+              <span v-if="tab === opt.value" class="menu-check">✓</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="header-dropdown" @mousedown.stop>
+          <button
+            class="menu-trigger-btn dummy-btn"
+            :class="{ open: dummyMenuOpen, active: currentDummyMode !== 'off' }"
+            title="协会打桩（仅记录单个精英木桩伤害）"
+            @click.stop="toggleDummyMenu"
+          >
+            <span>{{ currentDummyMode !== "off" ? "打桩中" : "打桩" }}</span>
+            <span class="menu-caret">▾</span>
+          </button>
+          <div v-if="dummyMenuOpen" class="header-menu-pop dummy-pop">
+            <button
+              v-for="opt in DUMMY_OPTIONS"
+              :key="opt.value"
+              class="header-menu-item dummy-item"
+              :class="{ active: currentDummyMode === opt.value }"
+              @click="selectDummyMode(opt.value)"
+            >
+              <div class="dummy-item-text">
+                <strong>{{ opt.label }}</strong>
+                <span class="dummy-item-desc">{{ opt.desc }}</span>
+              </div>
+              <span v-if="currentDummyMode === opt.value" class="menu-check">✓</span>
+            </button>
+          </div>
+        </div>
       </div>
 
       <div class="header-actions">
@@ -835,6 +950,19 @@ onUnmounted(() => {
     <div v-if="viewingHistoryLabel" class="history-banner">
       <span>历史：{{ viewingHistoryLabel }}</span>
       <button class="mini-btn active" @click="exitHistoryView">返回实时</button>
+    </div>
+
+    <div v-if="currentDummyMode !== 'off'" class="dummy-banner">
+      <span>
+        🎯 协会打桩 ·
+        <template v-if="snapshot.locked_dummy_name">
+          仅计「{{ snapshot.locked_dummy_name }}」
+        </template>
+        <template v-else>
+          等待命中精英木桩（#75 / #179）
+        </template>
+      </span>
+      <button class="mini-btn dummy-exit-btn" @click="selectDummyMode('off')">退出</button>
     </div>
 
     <div class="content">
