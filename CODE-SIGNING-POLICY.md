@@ -7,13 +7,14 @@
 
 - It captures **only local network traffic** passively via **Npcap** (`wpcap.dll`).
 - It **never** reads or writes game memory, injects DLLs, hooks DirectX/graphics APIs, modifies game files, or bypasses any anti-cheat or security control.
-- It only calculates local-player rDPS for the **Soul Musician · Concerto** spec (*灵魂乐手·协奏流*).
+- It calculates rDPS for the **Soul Musician · Concerto** spec (*灵魂乐手·协奏流*). Starting in v1.1.0, an optional decentralized peer-to-peer sync (via `iroh`, toggleable in settings) exchanges only anonymized per-`(provider, target)` rD deltas between consenting party members in the same scene; private stat panels are never transmitted.
 
 ### Privacy Policy
-MangoDPS operates **100% locally and offline**:
+MangoDPS collects **no centralized data**:
 
-- **Zero telemetry**: no usage analytics, crash reports, or heartbeat requests are sent anywhere.
-- **Zero data collection**: no accounts, emails, credentials, or personal identifiers are collected or uploaded.
+- **Zero telemetry**: no usage analytics, crash reports, or heartbeat requests are sent to any developer-controlled server.
+- **Zero data collection**: no accounts, emails, credentials, or personal identifiers are collected or stored externally.
+- **Optional P2P sync**: when enabled (default on, can be disabled in the UI), MangoDPS connects directly via `iroh` (using N0 public relays as fallback when NAT traversal requires it) using a scene-scoped derived key to exchange only anonymized concerto rD delta numbers.
 - **Local storage only**: UI preferences (window size, position, opacity, auto-reset timeout) and local combat history stay solely on the user's machine.
 
 ### Team Roles
@@ -35,13 +36,14 @@ All release binaries submitted for code signing must be manually approved by the
 
 - 仅通过 **Npcap**（`wpcap.dll`）只读旁路捕获**本地网络流量**；
 - **绝不**读取或修改游戏内存、注入 DLL、Hook 显卡/图形接口、修改游戏文件，亦不绕过任何反作弊或安全机制；
-- rDPS 仅统计本机玩家且仅支持 **灵魂乐手·协奏流**。
+- rDPS 仅支持 **灵魂乐手·协奏流**；自 v1.1.0 起支持可选的去中心化 P2P 协奏同步（基于 `iroh`，可在界面中一键关闭），仅在同场景队友之间交换脱敏的 rD 增量数值，绝不传输属性面板。
 
 ### 隐私策略
-芒果DPS 完全在**本机离线运行**：
+芒果DPS **不做任何中心化数据收集**：
 
-- **零遥测**：不发送任何使用统计、崩溃报告或联网心跳；
+- **零遥测**：不向任何开发者服务器发送使用统计、崩溃报告或联网心跳；
 - **零数据收集**：不收集、不上传任何账号、邮箱、凭证或个人身份信息；
+- **可选 P2P 同步**：默认开启（可在界面一键关闭），仅通过 `iroh`（必要时经 N0 公共中继协助打洞）使用场景级派生标识点对点交换脱敏的协奏 rD 增量数值；
 - **仅本地存储**：界面设置（窗口大小、位置、透明度、脱战重置时间）与战斗历史仅保存在用户本地电脑。
 
 ### 团队角色
