@@ -604,11 +604,11 @@ pub fn extract_buffs(data: &[u8]) -> Vec<RawBuffEvent> {
             }
         }
 
-        // BuffEventRemove: f1=2, f2=buff_uuid (varint)，交叉校验 entity_uuid 与外层 server_ms，避免无关子消息误删 Buff
+        // BuffEventRemove: f1=2, f2=buff_uuid (varint)。实机协议 Remove 不带 f4 时间戳，仅位于合法实体下且字段精简（<=3）
         if let (Some(2), Some(uid)) = (f1_var, f2_var) {
             if f2_bytes.is_none()
                 && entity_uuid.is_some()
-                && eff_server_ms.is_some()
+                && fs.len() <= 3
                 && uid > 0
                 && uid < 10_000_000
             {
@@ -975,7 +975,7 @@ mod tests {
         );
         assert_eq!(added[0].base_id, 2_207_252);
 
-        // 2) 孤立伪造 Remove（无 entity_uuid / 无 server_ms）必须被忽略
+        // 2) 孤立伪造 Remove（无 entity_uuid）必须被忽略
         let mut orphan_rm = Vec::new();
         push_varint_field(&mut orphan_rm, 1, 2);
         push_varint_field(&mut orphan_rm, 2, 77);
@@ -984,6 +984,7 @@ mod tests {
             "无上下文的孤立 Remove 不得被接受"
         );
 
+        // 3) 真实协议形态 Remove（合法 entity_uuid 下不带 f4 时间戳，仅有 f1=2, f2=77）必须正确提取
         let mut no_ts_inner = Vec::new();
         push_varint_field(&mut no_ts_inner, 1, 2);
         push_varint_field(&mut no_ts_inner, 2, 77);
@@ -992,12 +993,14 @@ mod tests {
         push_bytes_field(&mut no_ts_d1, 2, &no_ts_inner);
         let mut no_ts_root = Vec::new();
         push_bytes_field(&mut no_ts_root, 1, &no_ts_d1);
-        assert!(
-            extract_buffs(&no_ts_root).is_empty(),
-            "无外层 server_ms 时间戳的 Remove 不得被接受"
-        );
+        let rm_no_ts = extract_buffs(&no_ts_root);
+        assert_eq!(rm_no_ts.len(), 1, "挂在合法实体下无 f4 的真实 Remove 必须被提取");
+        assert_eq!(rm_no_ts[0].kind, BuffEventKind::Remove);
+        assert_eq!(rm_no_ts[0].entity_uuid, Some(real_player));
+        assert_eq!(rm_no_ts[0].buff_uuid, 77);
+        assert_eq!(rm_no_ts[0].server_ms, None);
 
-        // 3) 合法 Remove（合法 entity_uuid + server_ms + f1=2, f2=77）必须正确提取
+        // 4) 带外层 server_ms 的 Remove 同样应正确提取
         let mut valid_rm_ev = Vec::new();
         push_varint_field(&mut valid_rm_ev, 1, 2);
         push_varint_field(&mut valid_rm_ev, 2, 77);
@@ -1014,5 +1017,17 @@ mod tests {
         assert_eq!(removed[0].entity_uuid, Some(real_player));
         assert_eq!(removed[0].buff_uuid, 77);
         assert_eq!(removed[0].server_ms, Some(server_ms));
+
+        // 5) 实机抓包 cap_20261224_015310.jsonl 的真实 20 字节 Remove 帧回归验证
+        let real_rm_frame: [u8; 20] = [
+            0x0a, 0x12, 0x08, 0xc0, 0x80, 0xc0, 0x05, 0x12, 0x00, 0x1a, 0x00, 0x52, 0x07, 0x12,
+            0x05, 0x08, 0x02, 0x10, 0xd9, 0x01,
+        ];
+        let real_removed = extract_buffs(&real_rm_frame);
+        assert_eq!(real_removed.len(), 1);
+        assert_eq!(real_removed[0].kind, BuffEventKind::Remove);
+        assert_eq!(real_removed[0].entity_uuid, Some(11_534_400));
+        assert_eq!(real_removed[0].buff_uuid, 217);
+        assert_eq!(real_removed[0].server_ms, None);
     }
 }

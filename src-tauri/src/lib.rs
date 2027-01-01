@@ -520,7 +520,7 @@ fn end_combat(state: State<'_, AppState>) -> Result<CombatSnapshot, String> {
         let next = eng.snapshot();
         (prev, next)
     };
-    if prev_snap.event_count > 0 {
+    if prev_snap.event_count > 0 && !prev_snap.dummy_frozen {
         let label = prev_snap
             .targets
             .first()
@@ -556,7 +556,7 @@ fn set_dummy_mode(
         (prev, eng.snapshot())
     };
     if let Some(prev) = prev_snap {
-        if prev.event_count > 0 {
+        if prev.event_count > 0 && !prev.dummy_frozen {
             let label = prev
                 .targets
                 .first()

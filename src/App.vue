@@ -184,10 +184,11 @@ const currentTabLabel = computed(
   () => VIEW_OPTIONS.find((o) => o.value === tab.value)?.label ?? "aDPS"
 );
 
-const currentDummyMode = computed(() => snapshot.value.dummy_mode ?? "off");
-const dummyFrozen = computed(() => Boolean(snapshot.value.dummy_frozen));
+const currentDummyMode = computed(() => liveSnapshot.value.dummy_mode ?? "off");
+const dummyFrozen = computed(() => Boolean(liveSnapshot.value.dummy_frozen));
+const dummyLockedName = computed(() => liveSnapshot.value.locked_dummy_name ?? null);
 const dummyRemainText = computed(() => {
-  const sec = snapshot.value.dummy_remaining_sec ?? 180;
+  const sec = liveSnapshot.value.dummy_remaining_sec ?? 180;
   const s = Math.max(0, Math.ceil(sec));
   const m = Math.floor(s / 60);
   const r = s % 60;
@@ -965,16 +966,16 @@ onUnmounted(() => {
     </div>
 
     <div
-      v-if="currentDummyMode !== 'off'"
+      v-if="!viewingHistoryLabel && currentDummyMode !== 'off'"
       class="dummy-banner"
       :class="{ frozen: dummyFrozen }"
     >
       <span>
         <template v-if="dummyFrozen">
-          🔒 3分钟已冻结 · {{ snapshot.locked_dummy_name || "协会木桩" }}
+          🔒 3分钟已冻结 · {{ dummyLockedName || "协会木桩" }}
         </template>
         <template v-else>
-          🎯 打桩 · {{ snapshot.locked_dummy_name || "等待精英木桩" }} ·
+          🎯 打桩 · {{ dummyLockedName || "等待精英木桩" }} ·
           剩余 <strong class="dummy-remain">{{ dummyRemainText }}</strong>
         </template>
       </span>

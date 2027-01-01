@@ -626,7 +626,7 @@ impl CombatEngine {
     }
 
     fn advance_coverage(&mut self, ts: f64) {
-        if self.first_dmg_ts.is_none() {
+        if self.first_dmg_ts.is_none() || self.dummy_frozen {
             return;
         }
         if let Some(prev_ts) = self.cov_last_ts {
@@ -2261,8 +2261,20 @@ mod tests {
         let f_huge = build_damage_delta(4_915_264, 0, 99_999, 6_217_073_280, 2401);
         let f_heal = build_damage_delta(6_217_073_280, 2, 88_888, 6_217_073_280, 2206460);
 
-        // 首跳起表 t=100.0
+        // 首跳起表 t=100.0，挂入本机协奏光环以便校验冻结后覆盖率不再漂移
         eng.on_frame(100.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_10k);
+        eng.active_concerto_buffs.insert(
+            (6_217_073_280, 101),
+            ActiveBuff {
+                base_id: BUFF_CONCERTO_AURA,
+                fire_uuid: Some(6_217_073_280),
+                target_uuid: Some(6_217_073_280),
+                layer: 1,
+                create_ms: None,
+                duration_ms: None,
+            },
+        );
+        eng.cov_last_tier = 0.08;
         // 100s 未冻结
         eng.on_frame(200.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_20k);
         let s_mid = eng.snapshot();
@@ -2275,9 +2287,14 @@ mod tests {
         eng.on_frame(279.5, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_6k);
         // 180.0s 触发自动冻结，该跳丢弃
         eng.on_frame(280.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_huge);
-        // 185.0s 冻结后伤害与治疗均被丢弃
+        let frozen_t1_sec = eng.snapshot().concerto.coverage.tier1_sec;
+        let frozen_t1_pct = eng.snapshot().concerto.coverage.tier1_pct;
+        assert!(frozen_t1_sec > 0.0);
+
+        // 185.0s / 195.0s 冻结后伤害、治疗与覆盖率积分均必须停摆
         eng.on_frame(285.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_huge);
         eng.on_frame(285.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_heal);
+        eng.on_frame(295.0, Some(SERVICE_SCENE), Some(MID_SYNC_NEAR_DELTA), &f_huge);
 
         let s_end = eng.snapshot();
         assert!(s_end.dummy_frozen);
@@ -2286,6 +2303,8 @@ mod tests {
         assert!((s_end.total_damage - 36_000.0).abs() < 1e-6);
         assert!((s_end.total_heal - 0.0).abs() < 1e-6);
         assert!((s_end.players[0].dps - 200.0).abs() < 1e-6);
+        assert!((s_end.concerto.coverage.tier1_sec - frozen_t1_sec).abs() < 1e-9);
+        assert!((s_end.concerto.coverage.tier1_pct - frozen_t1_pct).abs() < 1e-9);
 
         // reset 后保留打桩模式并解除冻结，可以立刻打下一把
         eng.reset();
